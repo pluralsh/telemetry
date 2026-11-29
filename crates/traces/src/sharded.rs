@@ -644,19 +644,35 @@ impl ShardedTraces {
                     request
                 })
                 .collect::<Vec<_>>();
-            let responses = client.traceql_runs(requests, local).await?;
+            let responses = client.traceql_runs(requests.clone(), local).await?;
             // A run's hits come back in result order; the wave keeps the
             // first `needed` in candidate order, as a whole read's batch does.
-            // Runs are in candidate order too, so once earlier runs hold the
-            // hits the wave needs, later runs are cut, and so are their
-            // failures: a whole read never evaluates past its limit, so a
-            // later candidate over `max_spans_per_trace` must not fail it.
+            // A whole read never evaluates a candidate past its limit, so a
+            // trace there over `max_spans_per_trace` must not fail it. Runs
+            // are in candidate order: once earlier runs hold the hits the
+            // wave needs, later runs are cut, failures and all. A run that
+            // failed while asked for more hits than were still missing is
+            // asked again for just those, so only a failure within the
+            // limit fails the query.
             let mut found = Vec::new();
-            for (run, response) in runs.zip(responses) {
-                if found.len() >= needed {
+            for ((run, response), mut request) in runs.zip(responses).zip(requests) {
+                let missing = needed.saturating_sub(found.len());
+                if missing == 0 {
                     break;
                 }
-                let response = response?;
+                let response = match response {
+                    Err(_) if (missing as u64) < request.limit => {
+                        request.limit = missing as u64;
+                        client
+                            .traceql_runs(vec![request], local)
+                            .await?
+                            .pop()
+                            .ok_or_else(|| {
+                                Error::Unavailable("a split run returned no response".to_owned())
+                            })??
+                    }
+                    response => response?,
+                };
                 if !response.split_reader {
                     return Err(Error::Unavailable(
                         "a shard replica predates split reads; upgrade every reader before enabling sharding.read_groups.split".to_owned(),
@@ -1523,76 +1539,86 @@ mod tests {
 
     /// A whole read stops once it has `limit` hits and never evaluates the
     /// candidates after them, so a later trace over `max_spans_per_trace`
-    /// cannot fail it. A split read sends such a trace to another run, whose
-    /// failure must not fail the query either.
+    /// cannot fail it. A split read evaluates such a trace in another run,
+    /// or in the same run past the hits earlier runs found; its failure must
+    /// not fail the query either. Each trace of shard 1 is made too big in
+    /// turn, so every position in candidate order and in the runs is tried.
     #[tokio::test]
-    async fn split_reads_ignore_failures_past_the_limit() {
+    async fn split_reads_fail_only_where_whole_reads_do() {
         let namespace = Namespace::new("tenant").unwrap();
         let routing = assignment(2);
-        let mut traces = (1..=16)
+        let traces = (1..=16)
             .map(|id| trace(id, 1_000 - u64::from(id) * 10))
             .collect::<Vec<_>>();
-        // A trace on shard 1 gets more spans than the queries allow.
-        let fat = traces
-            .iter()
-            .position(|trace| route_trace(&routing, &namespace, trace) == ShardId::new(1))
-            .unwrap();
-        let spans = &mut traces[fat].resource_spans[0].scope_spans[0].spans;
-        let first = spans[0].clone();
-        for extra in 1..=3u8 {
-            let mut span = first.clone();
-            span.span_id = vec![0xF0 + extra; 8];
-            spans.push(span);
-        }
-        let everything = Arc::new(
-            ShardedTraces::open(
-                config(),
-                ShardingOptions::new(2, 2).unwrap(),
-                [ShardId::new(0), ShardId::new(1)],
-            )
-            .await
-            .unwrap(),
-        );
-        everything
-            .write(
-                &routing,
-                &namespace,
-                vec![TraceBatch::new(traces.clone())],
-                Durability::Written,
-            )
-            .await
-            .unwrap();
-        let (coordinator, shards) = reader_group(&everything, &routing, &namespace, &traces).await;
-        let options = QueryOptions {
-            limit: 1,
-            max_spans_per_trace: 2,
-            ..QueryOptions::default()
-        };
-        for query in ["{}", "{ .shard > 0 }"] {
-            let expected = everything
-                .query_traceql(&routing, &namespace, 0, 2_000, query, options)
+        let remote = (0..traces.len())
+            .filter(|&index| route_trace(&routing, &namespace, &traces[index]) == ShardId::new(1))
+            .collect::<Vec<_>>();
+        assert!(remote.len() >= 4);
+        let mut checked = 0;
+        for fat in remote {
+            let mut traces = traces.clone();
+            let spans = &mut traces[fat].resource_spans[0].scope_spans[0].spans;
+            let first = spans[0].clone();
+            for extra in 1..=3u8 {
+                let mut span = first.clone();
+                span.span_id = vec![0xF0 + extra; 8];
+                spans.push(span);
+            }
+            let everything = Arc::new(
+                ShardedTraces::open(
+                    config(),
+                    ShardingOptions::new(2, 2).unwrap(),
+                    [ShardId::new(0), ShardId::new(1)],
+                )
+                .await
+                .unwrap(),
+            );
+            everything
+                .write(
+                    &routing,
+                    &namespace,
+                    vec![TraceBatch::new(traces.clone())],
+                    Durability::Written,
+                )
                 .await
                 .unwrap();
-            assert_eq!(expected.len(), 1, "{query}");
-            for ways in [0usize, 2, 3, 8] {
-                shards.ways.store(ways, std::sync::atomic::Ordering::SeqCst);
-                shards.runs.store(0, std::sync::atomic::Ordering::SeqCst);
-                assert_eq!(
-                    coordinator
+            let (coordinator, shards) =
+                reader_group(&everything, &routing, &namespace, &traces).await;
+            for limit in [1, 2, 3] {
+                let options = QueryOptions {
+                    limit,
+                    max_spans_per_trace: 2,
+                    ..QueryOptions::default()
+                };
+                for query in ["{}", "{ .shard > 0 }"] {
+                    // The reader group read whole: limits apply per shard.
+                    shards.ways.store(0, std::sync::atomic::Ordering::SeqCst);
+                    let Ok(expected) = coordinator
                         .query_traceql(&routing, &namespace, 0, 2_000, query, options)
                         .await
-                        .unwrap(),
-                    expected,
-                    "{query} ways {ways}"
-                );
-                assert_eq!(
-                    shards.runs.load(std::sync::atomic::Ordering::SeqCst) > 0,
-                    ways >= 2
-                );
+                    else {
+                        continue;
+                    };
+                    for ways in [2usize, 3, 4, 8] {
+                        shards.ways.store(ways, std::sync::atomic::Ordering::SeqCst);
+                        shards.runs.store(0, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(
+                            coordinator
+                                .query_traceql(&routing, &namespace, 0, 2_000, query, options)
+                                .await
+                                .unwrap(),
+                            expected,
+                            "{query} limit {limit} ways {ways} fat {fat}"
+                        );
+                        assert!(shards.runs.load(std::sync::atomic::Ordering::SeqCst) > 0);
+                        checked += 1;
+                    }
+                }
             }
+            coordinator.close().await.unwrap();
+            everything.close().await.unwrap();
         }
-        coordinator.close().await.unwrap();
-        everything.close().await.unwrap();
+        assert!(checked > 0);
     }
 
     #[test]

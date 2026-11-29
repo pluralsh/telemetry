@@ -190,6 +190,7 @@ impl ShardedMetrics {
     }
 
     /// One shard's partial series for each of `queries`.
+    #[allow(clippy::too_many_arguments)]
     async fn shard_partials(
         &self,
         shard: ShardId,
