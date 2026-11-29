@@ -21,7 +21,13 @@ from harness.fuzz.config import (
 )
 from harness.fuzz.cpus import CpuLayout, lane_ranges
 from harness.fuzz.logs import PUSH_BYTES, LogsFuzz, _grouped_positional
-from harness.fuzz.metrics import MetricsFuzz, mqe_duplicate_series_quirk
+from harness.fuzz.metrics import (
+    MetricsFuzz,
+    go_math_quirk,
+    matcher_label,
+    mqe_duplicate_series_quirk,
+    near_float_limit,
+)
 from harness.fuzz.rand import derive, quote, regex_escape
 from harness.fuzz.runner import (
     ORACLE_ANSWERS,
@@ -35,6 +41,7 @@ from harness.fuzz.runner import (
     classify,
     settle_mismatch,
 )
+from harness.fuzz.split import split_evidence
 from harness.fuzz.traces import TracesFuzz, format_duration
 from harness.fuzz.transport import Exchange, Request
 from harness.metrics.wire import decode_remote_write
@@ -484,6 +491,19 @@ def test_runner_records_outcomes_and_artifacts(servers, config) -> None:
     assert "fake.echo" in (root / "summary.md").read_text()
 
 
+def test_runner_adds_the_products_report_to_the_summary(servers, config) -> None:
+    oracle, _ = servers
+    settings = config("fake", FUZZ_DURATION="20s", FUZZ_MAX_CASES="3", FUZZ_SETTLE="0")
+    product = _FakeProduct(settings, oracle, oracle)
+    evidence = split_evidence({"fake-split-0a": ""})
+    product.report = lambda: ({"split": evidence}, ["no read was split"])
+    summary = Runner(product, settings).run()
+    assert summary.failed and summary.reasons == ["no read was split"]
+    value = json.loads((settings.output_dir / "summary.json").read_text())
+    assert value["split"] == evidence and value["reasons"] == ["no read was split"]
+    assert "Read-group splitting" in (settings.output_dir / "summary.md").read_text()
+
+
 def test_runner_calls_an_unstable_oracle_unstable(config) -> None:
     started = [_serve(flaky=True), _serve(divergent=True)]
     oracle, impl = (f"http://127.0.0.1:{server.server_port}" for server in started)
@@ -610,3 +630,47 @@ def test_cpu_layout_stays_inside_its_lane() -> None:
         CpuLayout.plan(12, runner=True, lane="8-13")
     with pytest.raises(ValueError):
         lane_ranges(12, 4)
+
+
+@pytest.mark.parametrize(
+    ("detail", "quirk"),
+    [
+        # exp(709.509...) is finite; Go overflows it.
+        ("query: values differ: inf != 1.3678188429776854e+308", True),
+        # ln and log10 of 5e-324.
+        ("query: values differ: -709.0895657128241 != -744.4400719213812", True),
+        ("query: values differ: -307.9536855642528 != -323.3062153431158", True),
+        # 5e-324 ^ 1e-9, through Go's ln(5e-324).
+        ("query: values differ: 0.9999992909106857 != 0.9999992555602052", True),
+        ("query: values differ: 0.9999992909106857 != 0.9999992", False),
+        ("query: values differ: inf != 1e300", False),
+        ("query: values differ: inf != inf", False),
+        ("query: values differ: -709.0895657128241 != -700.0", False),
+        ("query: values differ: 1.0 != 2.0", False),
+        ("query: result count differs: expected 7, got 8", False),
+    ],
+)
+def test_go_math_quirks_are_recognised(detail: str, quirk: bool) -> None:
+    assert go_math_quirk(detail) is quirk
+
+
+@pytest.mark.parametrize(
+    "matcher", ['service="a"', 'service!="a"', 'service=~"a|b"', 'service!~"a|b"']
+)
+def test_matcher_label_reads_every_operator(matcher: str) -> None:
+    assert matcher_label(matcher) == "service"
+
+
+@pytest.mark.parametrize(
+    ("detail", "near"),
+    [
+        ("query: values differ: inf != nan", True),
+        ("query: values differ: -inf != 1e308", True),
+        ("query: values differ: 1.2e301 != 3e300", True),
+        ("query: values differ: inf != 5.0", False),
+        ("query: values differ: 1.0 != 2.0", False),
+        ("query: result count differs: expected 7, got 8", False),
+    ],
+)
+def test_near_float_limit(detail: str, near: bool) -> None:
+    assert near_float_limit(detail) is near

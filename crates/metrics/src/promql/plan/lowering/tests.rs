@@ -678,3 +678,15 @@ fn should_build_lowering_context_for_instant_query() {
     assert!(ictx.is_instant());
     assert_eq!(ictx.lookback_delta_ms, 60_000);
 }
+
+#[test]
+fn should_read_pushdown_named_metrics_from_storage_without_partials() {
+    // A metric may be called `__pushdown_0`; only a query carrying pushed
+    // partials reads such selectors as their placeholders.
+    match lower(&parse("__pushdown_0"), &ctx()).unwrap() {
+        LogicalPlan::VectorSelector { selector, .. } => {
+            assert_eq!(selector.name.as_deref(), Some("__pushdown_0"));
+        }
+        other => panic!("unexpected lowering: {other:?}"),
+    }
+}

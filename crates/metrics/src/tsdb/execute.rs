@@ -76,6 +76,11 @@ pub(crate) async fn execute_query_source<S: crate::promql::source::SeriesSource 
         let span = tracing::debug_span!("phase", name = "optimize");
         let t0 = Instant::now();
         let logical = span.in_scope(|| crate::promql::plan::optimize(logical));
+        let logical = if ctx.sum_residual {
+            crate::promql::plan::into_sum_residual(logical).map_err(plan_error_to_query_error)?
+        } else {
+            logical
+        };
         if let Some(c) = trace_collector.as_ref() {
             c.record_phase(Phase::Optimize, t0.elapsed().as_nanos() as u64);
         }

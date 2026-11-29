@@ -28,6 +28,7 @@ from ..metrics.normalize import (
 )
 from ..metrics.wire import remote_write_body
 from ..process import wait_http
+from . import split
 from .cold import ColdProduct, ColdService, ColdStack
 from .config import Endpoint, FuzzConfig, endpoint_from_env
 from .network import minio_floor_url, service_url
@@ -61,8 +62,10 @@ STORAGES = ("s3", "local")
 # (its cache sizes, buffered writes flushed every 10s), the shape of the
 # single-binary oracles, for benchmarks. `production-sharded` runs the
 # operator's settings as two writers and a reader, to measure what sharding
-# costs against `production`.
-IMPL_CONFIGS = ("regression", "production", "production-sharded")
+# costs against `production`. `split` runs the regression writers and reads
+# through two reader groups of two replicas each, splitting every shard read
+# across a group, with PromQL pushdown on (`reader-group-split.yaml`).
+IMPL_CONFIGS = ("regression", "production", "production-sharded", split.SPLIT)
 STANDALONE_URL = service_url("metrics-standalone", 8080, 18083)
 STANDALONE_S3_URL = service_url("metrics-s3", 8080, 18084)
 MIMIR_URL = service_url("mimir", 8080, 19009)
@@ -72,6 +75,10 @@ WRITER_URLS = (
     service_url("metrics-writer-1", 8080, 18081),
 )
 READER_URL = service_url("metrics-reader", 8080, 18082)
+SPLIT_URLS = {
+    name: service_url(name, 8080, port)
+    for name, port in zip(split.replicas("metrics"), range(18087, 18091), strict=True)
+}
 MIMIR_BLOCKS_ENVIRONMENT = {
     "MIMIR_QUERY_INGESTERS_WITHIN": "1s",
     "MIMIR_QUERY_STORE_AFTER": "0s",
@@ -185,10 +192,22 @@ def prometheus_comparator(
     ranked: bool = False,
     fused: bool = False,
     exp_labels: bool = False,
+    go_math: bool = False,
+    pushdown: bool = False,
 ) -> None:
     try:
         _compare(oracle, impl, ranked=ranked)
     except (AssertionError, Mismatch) as error:
+        if pushdown and near_float_limit(str(error)):
+            raise Inconclusive(
+                "pushed-down sums near the float limit overflow depending on "
+                f"the order they are added in: {error}"
+            ) from error
+        if go_math and go_math_quirk(str(error)):
+            raise Inconclusive(
+                "Go's math.Exp overflows short of the float range and its "
+                f"Log mishandles subnormals: {error}"
+            ) from error
         if fused and platform.machine() in ("arm64", "aarch64"):
             raise Inconclusive(
                 "Go may fuse multiply-adds on arm64, moving quantile weights and "
@@ -200,6 +219,74 @@ def prometheus_comparator(
                 f"the 1-ulp difference into a label: {error}"
             ) from error
         raise
+
+
+GO_MATH = re.compile(r"\b(exp|ln|log10)\(|\^")
+_VALUES_DIFFER = re.compile(r"values differ: (\S+) != (\S+)")
+# Go's math.Exp returns +Inf from about x = 709.09 (exp ≈ 9e307) although the
+# float range ends at 709.78; its Log and Log10 treat subnormals as about
+# the smallest normal, answering at least these where the truth is lower.
+GO_EXP_FINITE_FROM = 8.9e307
+GO_LOG_FLOORS = ((-709.1, -708.39), (-307.96, -307.65))
+# math.Pow(x, y) goes through that Log too: for the generated subnormal
+# 5e-324 its answer's log is Go's ln(5e-324) where the truth's is ln(5e-324).
+GO_POW_SUBNORMAL = 744.4400719213812 / 709.0895657128241
+
+
+def go_math_quirk(detail: str) -> bool:
+    """Whether a mismatch's first differing value is one of Go's: `+Inf`
+    for a finite `exp` near the top of the range, or a subnormal's `ln` or
+    `log10` clamped near the smallest normal's, or a power of `5e-324`
+    computed through that clamped log."""
+    match = _VALUES_DIFFER.search(detail)
+    if match is None:
+        return False
+    try:
+        oracle, impl = float(match.group(1)), float(match.group(2))
+    except ValueError:
+        return False
+    if oracle == math.inf:
+        return math.isfinite(impl) and impl >= GO_EXP_FINITE_FROM
+    if not math.isfinite(impl):
+        return False
+    if any(low <= oracle <= high and impl < low for low, high in GO_LOG_FLOORS):
+        return True
+    if 0 < oracle < math.inf and impl > 0 and oracle != 1 and impl != 1:
+        ratio = math.log(impl) / math.log(oracle)
+        return math.isclose(ratio, GO_POW_SUBNORMAL, rel_tol=1e-6)
+    return False
+
+
+_MATCHER_LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def matcher_label(matcher: str) -> str:
+    """The label a matcher such as `a!~"x"` constrains."""
+    match = _MATCHER_LABEL.match(matcher)
+    return match.group(0) if match else matcher
+
+
+# Where pushdown is on, sum and avg add partials, and coordinators add groups,
+# in another order than Prometheus does, so whether a sum near the top of the
+# float range overflows to ±Inf (or meets the opposite infinity as NaN) can
+# differ; documentation/metrics/prometheus-compatibility.md.
+PUSHED_AGGREGATION = re.compile(r"\b(sum|avg)\b")
+NEAR_FLOAT_LIMIT = 1e300
+
+
+def near_float_limit(detail: str) -> bool:
+    """Whether a mismatch's first differing values are both infinite, NaN or
+    at least `NEAR_FLOAT_LIMIT` in magnitude."""
+    match = _VALUES_DIFFER.search(detail)
+    if match is None:
+        return False
+    try:
+        values = [float(match.group(1)), float(match.group(2))]
+    except ValueError:
+        return False
+    return all(
+        not math.isfinite(value) or abs(value) >= NEAR_FLOAT_LIMIT for value in values
+    )
 
 
 def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:
@@ -234,14 +321,21 @@ def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:
         assert_query_equivalent("query", _ranked(expected), _ranked(actual))
 
 
-def _comparator(query: str):
+def _comparator(query: str, *, pushdown: bool = False):
     ranked = query.startswith(("topk", "bottomk"))
     fused = "quantile" in query or FUSED_ROUND.search(query) is not None
     exp_labels = "count_values" in query and "exp(" in query
-    if not (ranked or fused or exp_labels):
+    go_math = GO_MATH.search(query) is not None
+    pushdown = pushdown and PUSHED_AGGREGATION.search(query) is not None
+    if not (ranked or fused or exp_labels or go_math or pushdown):
         return prometheus_comparator
     return functools.partial(
-        prometheus_comparator, ranked=ranked, fused=fused, exp_labels=exp_labels
+        prometheus_comparator,
+        ranked=ranked,
+        fused=fused,
+        exp_labels=exp_labels,
+        go_math=go_math,
+        pushdown=pushdown,
     )
 
 
@@ -346,6 +440,7 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
         "metrics-reader": "impl",
         "metrics-standalone": "impl",
         "metrics-s3": "impl",
+        **dict.fromkeys(SPLIT_URLS, "impl"),
     }
     # Prometheus rejects samples older than its head max time minus 1h.
     default_window = "30m"
@@ -383,10 +478,15 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
                 f"FUZZ_METRICS_CONFIG={self.impl_config} requires "
                 "FUZZ_METRICS_STORAGE=s3"
             )
+        if self.impl_config == split.SPLIT:
+            split.validate(self.name, config)
+            self.min_settle_s = split.SETTLE_S
         if self.storage == "local":
             write_url = read_url = STANDALONE_URL
         elif self.impl_config == "production":
             write_url = read_url = STANDALONE_S3_URL
+        elif self.impl_config == split.SPLIT:
+            write_url, read_url = WRITER_URLS[0], next(iter(SPLIT_URLS.values()))
         else:
             write_url, read_url = WRITER_URLS[0], READER_URL
         if self.oracle == "prometheus":
@@ -419,10 +519,17 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
         self.cold_samples: dict[str, int] = defaultdict(int)
 
     def stack(self) -> AbstractContextManager[object]:
+        readers = (
+            SPLIT_URLS
+            if self.impl_config == split.SPLIT
+            else {"metrics-reader": READER_URL}
+        )
+
         def start_reader(project: ComposeProject) -> None:
             # Readers require every writer-created shard manifest to exist.
-            project.up("metrics-reader")
-            wait_http(f"{READER_URL}/-/ready")
+            project.up(*readers)
+            for url in readers.values():
+                wait_http(f"{url}/-/ready")
 
         if self.oracle == "prometheus":
             oracle_service, oracle_ready, profiles = (
@@ -462,6 +569,8 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
                 "production" if self.impl_config == "production-sharded" else "."
             )
             services += ("metrics-writer-0", "metrics-writer-1")
+            if self.impl_config == split.SPLIT:
+                profiles += (split.SPLIT,)
             impl_ready = tuple(f"{url}/-/ready" for url in WRITER_URLS)
             after_start = start_reader
         return fuzz_stack(
@@ -490,7 +599,10 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
         else:
             for index, url in enumerate(WRITER_URLS):
                 urls[f"metrics-writer-{index}"] = f"{url}/-/ready"
-            urls["metrics-reader"] = f"{READER_URL}/-/ready"
+            if self.impl_config == split.SPLIT:
+                urls.update({name: f"{u}/-/ready" for name, u in SPLIT_URLS.items()})
+            else:
+                urls["metrics-reader"] = f"{READER_URL}/-/ready"
         if self.storage == "s3" or self.oracle != "prometheus":
             urls.update(minio_floor_url(19000))
         return urls
@@ -556,6 +668,14 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
             "impl_config": self.impl_config,
             **super().describe(),
         }
+
+    def report(self) -> tuple[dict[str, Any], list[str]]:
+        if self.impl_config != split.SPLIT:
+            return {}, []
+        return split.report(
+            {name: f"{url}/metrics" for name, url in SPLIT_URLS.items()},
+            split.METRICS_COUNTERS,
+        )
 
     # Cold reads --------------------------------------------------------------
 
@@ -1291,7 +1411,7 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
                 Request(
                     "GET", "/api/v1/query", (("query", query), ("time", f"{at:.3f}"))
                 ),
-                _comparator(query),
+                _comparator(query, pushdown=self.impl_config == split.SPLIT),
                 oracle_quirk=self._oracle_quirk,
             )
         if kind == "range":
@@ -1311,7 +1431,7 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
                         ("step", str(step)),
                     ),
                 ),
-                _comparator(query),
+                _comparator(query, pushdown=self.impl_config == split.SPLIT),
                 oracle_quirk=self._oracle_quirk,
             )
         # Prometheus answers series/label lookups at head-block granularity, so
@@ -1378,9 +1498,8 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
         matchers = [f"fuzz_run={quote(self.config.run_id)}"]
         for _ in range(weighted(rng, [(4, 0), (4, 1), (2, 2), (0.5, 3)])):
             matcher = self._matcher(rng)
-            label = matcher.split("=", 1)[0].rstrip("!")
             if distinct and any(
-                m.split("=", 1)[0].rstrip("!") == label for m in matchers
+                matcher_label(m) == matcher_label(matcher) for m in matchers
             ):
                 continue
             matchers.append(matcher)
