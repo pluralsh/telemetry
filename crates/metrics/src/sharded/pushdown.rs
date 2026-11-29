@@ -88,6 +88,11 @@ impl ShardedMetrics {
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
+        let residuals = plan.residuals().collect::<Vec<_>>();
+        let sum_residuals = residuals
+            .iter()
+            .map(|&(residual, _)| residual as u32)
+            .collect::<Vec<_>>();
         let mut shards = self
             .shards
             .entries()
@@ -102,22 +107,44 @@ impl ShardedMetrics {
                 shard,
                 is_local,
                 namespace,
-                &queries,
+                (&queries, &sum_residuals),
                 (start_ms, end_ms, step_ms),
                 ranges,
             )
         }))
         .await?;
-        ::metrics::counter!("metrics_pushdown_total", "result" => "pushed").increment(1);
-        let partials = (0..queries.len())
-            .map(|index| {
-                PrecomputedRef(Arc::new(PrecomputedSeries {
-                    series: per_shard
+        let huge = plan.guards().any(|index| {
+            per_shard.iter().any(|shard| {
+                shard[index].iter().any(|series| {
+                    series
+                        .samples
                         .iter()
-                        .flat_map(|shard| shard[index].iter().cloned())
-                        .collect(),
-                }))
+                        .any(|&(_, v)| v.abs() >= crate::pushdown::HUGE)
+                })
             })
+        });
+        if huge {
+            ::metrics::counter!("metrics_pushdown_total", "result" => "huge_values").increment(1);
+            return Ok(None);
+        }
+        ::metrics::counter!("metrics_pushdown_total", "result" => "pushed").increment(1);
+        let mut partials = (0..queries.len())
+            .map(|index| {
+                per_shard
+                    .iter()
+                    .flat_map(|shard| shard[index].iter().cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        // Each shard's rounding residual joins its sum, so the coordinator's
+        // compensated sum adds back what every shard's rounding lost.
+        for &(residual, sum) in &residuals {
+            let lost = std::mem::take(&mut partials[residual]);
+            partials[sum].extend(lost);
+        }
+        let partials = partials
+            .into_iter()
+            .map(|series| PrecomputedRef(Arc::new(PrecomputedSeries { series })))
             .collect();
         Ok(Some(PushedDown {
             query: plan.query,
@@ -164,7 +191,7 @@ impl ShardedMetrics {
         shard: ShardId,
         is_local: bool,
         namespace: &Namespace,
-        queries: &[String],
+        (queries, sum_residuals): (&[String], &[u32]),
         (start_ms, end_ms, step_ms): (i64, i64, i64),
         ranges: &[(i64, i64)],
     ) -> Result<Vec<Vec<RangeSample>>, QueryError> {
@@ -191,6 +218,7 @@ impl ShardedMetrics {
                 end_ms
             },
             step_ms,
+            sum_residuals: sum_residuals.to_vec(),
         };
         let requests = match ways {
             Some(ways) => {
@@ -259,7 +287,7 @@ impl ShardedMetrics {
             .evaluate_on_shard(
                 shard,
                 &namespace,
-                &request.queries,
+                (&request.queries, &request.sum_residuals),
                 (request.start_ms, request.end_ms, request.step_ms),
                 &ranges,
             )
@@ -296,12 +324,13 @@ impl ShardedMetrics {
         self.serve_evaluate_local(&request).await
     }
 
-    /// Each of `queries` evaluated over shard `shard`'s own series.
+    /// Each of `queries` evaluated over shard `shard`'s own series; those
+    /// `sum_residuals` indexes as the rounding residual of their `sum`.
     async fn evaluate_on_shard(
         &self,
         shard: ShardId,
         namespace: &Namespace,
-        queries: &[String],
+        (queries, sum_residuals): (&[String], &[u32]),
         (start_ms, end_ms, step_ms): (i64, i64, i64),
         ranges: &[(i64, i64)],
     ) -> Result<Vec<Vec<RangeSample>>, QueryError> {
@@ -309,12 +338,14 @@ impl ShardedMetrics {
         let lookback = duration_to_ms(options.lookback_delta);
         let source = Arc::new(self.local_source(shard, namespace, ranges).await?);
         let instant = step_ms == 0;
-        try_join_all(queries.iter().map(|query| {
-            let plan = self.tuned(if instant {
-                crate::promql::plan::LoweringContext::for_instant(start_ms, lookback)
-            } else {
-                crate::promql::plan::LoweringContext::new(start_ms, end_ms, step_ms, lookback)
-            });
+        try_join_all(queries.iter().enumerate().map(|(index, query)| {
+            let plan = self
+                .tuned(if instant {
+                    crate::promql::plan::LoweringContext::for_instant(start_ms, lookback)
+                } else {
+                    crate::promql::plan::LoweringContext::new(start_ms, end_ms, step_ms, lookback)
+                })
+                .with_sum_residual(sum_residuals.contains(&(index as u32)));
             let source = Arc::clone(&source);
             async move {
                 let outcome = execute_query_source(

@@ -21,7 +21,7 @@ from harness.fuzz.config import (
 )
 from harness.fuzz.cpus import CpuLayout, lane_ranges
 from harness.fuzz.logs import PUSH_BYTES, LogsFuzz, _grouped_positional
-from harness.fuzz.metrics import MetricsFuzz, mqe_duplicate_series_quirk
+from harness.fuzz.metrics import MetricsFuzz, go_math_quirk, mqe_duplicate_series_quirk
 from harness.fuzz.rand import derive, quote, regex_escape
 from harness.fuzz.runner import (
     ORACLE_ANSWERS,
@@ -624,3 +624,22 @@ def test_cpu_layout_stays_inside_its_lane() -> None:
         CpuLayout.plan(12, runner=True, lane="8-13")
     with pytest.raises(ValueError):
         lane_ranges(12, 4)
+
+
+@pytest.mark.parametrize(
+    ("detail", "quirk"),
+    [
+        # exp(709.509...) is finite; Go overflows it.
+        ("query: values differ: inf != 1.3678188429776854e+308", True),
+        # ln and log10 of 5e-324.
+        ("query: values differ: -709.0895657128241 != -744.4400719213812", True),
+        ("query: values differ: -307.9536855642528 != -323.3062153431158", True),
+        ("query: values differ: inf != 1e300", False),
+        ("query: values differ: inf != inf", False),
+        ("query: values differ: -709.0895657128241 != -700.0", False),
+        ("query: values differ: 1.0 != 2.0", False),
+        ("query: result count differs: expected 7, got 8", False),
+    ],
+)
+def test_go_math_quirks_are_recognised(detail: str, quirk: bool) -> None:
+    assert go_math_quirk(detail) is quirk

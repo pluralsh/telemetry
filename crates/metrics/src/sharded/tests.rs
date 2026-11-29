@@ -1442,3 +1442,162 @@ async fn raw_reads_split_by_time_answer_exactly_like_unsplit_reads() {
     }
     everything.close().await.unwrap();
 }
+
+/// A series of `metric` that `namespace` routes to `shard`.
+fn series_in_namespace_on_shard(
+    namespace: &Namespace,
+    metric: &str,
+    shard: u32,
+    tag: usize,
+    samples: Vec<Sample>,
+) -> Series {
+    let routing = assignment(2);
+    (0..10_000)
+        .map(|candidate| {
+            Series::new(
+                metric,
+                vec![
+                    Label::new("instance", format!("instance-{candidate}")),
+                    Label::new("tag", tag.to_string()),
+                ],
+                samples.clone(),
+            )
+        })
+        .find(|series| route(&routing, namespace, &series.labels, TEST_TIME_MS).get() == shard)
+        .unwrap_or_else(|| panic!("no labels route to shard {shard}"))
+}
+
+/// Shards round their compensated sums to one `f64`; what that loses must
+/// reach the coordinator, or sums that cancel across shards come out wrong
+/// (here 0 instead of 2). Inputs near overflow are summed over raw samples,
+/// since only the order of the whole sum decides whether it overflows.
+#[tokio::test]
+async fn pushed_down_sums_keep_what_shard_rounding_loses() {
+    use std::sync::atomic::Ordering;
+    let directory = tempfile::tempdir().unwrap();
+    let config = Config {
+        storage: SlateDbStorageConfig {
+            path: "residual".to_owned(),
+            object_store: ObjectStoreConfig::Local(LocalObjectStoreConfig {
+                path: directory.path().to_string_lossy().into_owned(),
+            }),
+            settings_path: None,
+            l0_flush_parallelism: None,
+            block_cache: None,
+            meta_cache: None,
+            disk: Default::default(),
+        },
+        ..Default::default()
+    };
+    let options = ShardingOptions::new(2, DEFAULT_IO_CONCURRENCY_LIMIT).unwrap();
+    let namespace = Namespace::new("residual").unwrap();
+    let writers =
+        ShardedMetrics::open_writers(config.clone(), options, [ShardId::new(0), ShardId::new(1)])
+            .await
+            .unwrap();
+    let now = common::time::now_ms() / 60_000 * 60_000;
+    let from = now - 10 * 60_000;
+    let constant = |value: f64| {
+        (from..=now)
+            .step_by(60_000)
+            .map(|t| Sample::new(t, value))
+            .collect::<Vec<_>>()
+    };
+    let mut series = Vec::new();
+    for (tag, (metric, shard, value)) in [
+        // Each shard's sum rounds to ±1e16, losing its 1.
+        ("cancel", 0, 1e16),
+        ("cancel", 0, 1.0),
+        ("cancel", 1, -1e16),
+        ("cancel", 1, 1.0),
+        // A finite mean whose sum overflows.
+        ("huge", 0, 1e308),
+        ("huge", 1, 1e308),
+        ("huge", 1, 1e308),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        series.push(series_in_namespace_on_shard(
+            &namespace,
+            metric,
+            shard,
+            tag,
+            constant(value),
+        ));
+    }
+    writers
+        .write(&assignment(2), &namespace, series, Visibility::Durable)
+        .await
+        .unwrap();
+    writers.close().await.unwrap();
+
+    let transport = InProcessShards::default();
+    let mut groups = std::collections::BTreeMap::new();
+    for shard in [ShardId::new(0), ShardId::new(1)] {
+        let group = ShardedMetrics::open_readers(
+            config.clone(),
+            options,
+            vec![shard],
+            DbReaderOptions {
+                skip_wal_replay: false,
+                ..DbReaderOptions::default()
+            },
+            64 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert!(group.shards().scope_readers_to(shard));
+        assert!(group.connect_remote_shards(Arc::new(transport.clone())));
+        groups.insert(shard, Arc::new(group));
+    }
+    assert!(transport.peers.set(groups.clone()).is_ok());
+    let coordinator = &groups[&ShardId::new(0)];
+    coordinator.set_routing_cutovers(Vec::new());
+
+    let values = |result: Vec<RangeSample>| {
+        result
+            .into_iter()
+            .flat_map(|series| series.samples.into_iter().map(|(_, v)| v))
+            .collect::<Vec<_>>()
+    };
+    for (query, expected) in [
+        ("sum(cancel)", 2.0),
+        ("avg(cancel)", 0.5),
+        ("sum(huge)", f64::INFINITY),
+        ("avg(huge)", 1e308),
+    ] {
+        for pushdown in [false, true] {
+            coordinator.set_pushdown(pushdown);
+            transport.evaluations.store(0, Ordering::SeqCst);
+            let range = coordinator
+                .query_range(
+                    &namespace,
+                    query,
+                    at(now - 5 * 60_000)..=at(now),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            let instant = coordinator
+                .query(&namespace, query, Some(at(now)))
+                .await
+                .unwrap()
+                .into_matrix();
+            let (range, instant) = (values(range), values(instant));
+            assert_eq!(range.len(), 6, "{query} pushdown {pushdown}: {range:?}");
+            assert!(
+                range.iter().chain(&instant).all(|&v| v == expected),
+                "{query} pushdown {pushdown}: range {range:?}, instant {instant:?}"
+            );
+            assert_eq!(
+                transport.evaluations.load(Ordering::SeqCst) > 0,
+                pushdown,
+                "{query} pushdown {pushdown}"
+            );
+        }
+    }
+    for group in groups.values() {
+        group.close().await.unwrap();
+    }
+}

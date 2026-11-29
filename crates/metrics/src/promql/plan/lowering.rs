@@ -75,6 +75,9 @@ pub struct LoweringContext {
     /// Subtrees the shards already evaluated, which selectors named
     /// `__pushdown_<index>` stand for.
     pub precomputed: Arc<Vec<super::super::operators::precomputed::PrecomputedRef>>,
+    /// The query is a `sum` to evaluate as its rounding residual
+    /// ([`AggregateKind::SumResidual`]), for a shard's pushed-down partial.
+    pub sum_residual: bool,
 }
 
 /// Name of the selector standing for pushed-down subtree `index`.
@@ -94,6 +97,7 @@ impl PartialEq for LoweringContext {
             && self.lookback_delta_ms == other.lookback_delta_ms
             && self.parallelism == other.parallelism
             && self.label_projection == other.label_projection
+            && self.sum_residual == other.sum_residual
     }
 }
 
@@ -110,6 +114,7 @@ impl LoweringContext {
             trace: None,
             label_projection: true,
             precomputed: Arc::default(),
+            sum_residual: false,
         }
     }
 
@@ -125,11 +130,17 @@ impl LoweringContext {
             trace: None,
             label_projection: true,
             precomputed: Arc::default(),
+            sum_residual: false,
         }
     }
 
     pub fn with_parallelism(mut self, parallelism: super::parallelism::Parallelism) -> Self {
         self.parallelism = parallelism;
+        self
+    }
+
+    pub fn with_sum_residual(mut self, sum_residual: bool) -> Self {
+        self.sum_residual = sum_residual;
         self
     }
 
@@ -172,6 +183,27 @@ fn is_pushdown_name(name: &str) -> bool {
 /// Lower a parsed PromQL expression into a [`LogicalPlan`].
 ///
 /// See the module docs for the lowering rules.
+/// `plan`, a `sum` aggregation, as its rounding residual
+/// ([`LoweringContext::sum_residual`]).
+pub fn into_sum_residual(plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
+    match plan {
+        LogicalPlan::Aggregate {
+            kind: AggregateKind::Sum,
+            child,
+            param,
+            grouping,
+        } => Ok(LogicalPlan::Aggregate {
+            kind: AggregateKind::SumResidual,
+            child,
+            param,
+            grouping,
+        }),
+        _ => Err(PlanError::UnsupportedExpression(
+            "a sum residual needs a sum aggregation".into(),
+        )),
+    }
+}
+
 pub fn lower(expr: &parser::Expr, ctx: &LoweringContext) -> Result<LogicalPlan, PlanError> {
     match expr {
         parser::Expr::VectorSelector(vs) if vs.name.as_deref().is_some_and(is_pushdown_name) => {

@@ -417,26 +417,23 @@ fn should_expose_static_schema_after_drain() {
 }
 
 #[test]
-fn should_distinguish_nan_and_value_by_bit_pattern() {
-    // given: two inputs with NaN values that have *different* bit
-    // patterns — they should end up in two separate buckets in the
-    // intermediate map even though both render to "NaN".
-    // To keep the test deterministic and user-facing, we check that a
-    // NaN-valued input produces a `{version="NaN"}` output series and
-    // the count is correct for repeated NaN inputs.
-    let in_schema = mk_input_schema(3);
+fn should_count_every_nan_bit_pattern_as_one_value() {
+    // given: NaNs with different bit patterns, which Prometheus formats
+    // alike and so groups into one `{version="NaN"}` series.
+    let in_schema = mk_input_schema(4);
     let grid = mk_grid(1);
     let nan_a = f64::NAN;
-    // Construct a different NaN bit pattern.
     let nan_b = f64::from_bits(f64::NAN.to_bits() ^ 0x1);
-    assert!(nan_b.is_nan());
+    let nan_c = -f64::NAN;
+    assert!(nan_b.is_nan() && nan_c.is_nan());
     assert_ne!(nan_a.to_bits(), nan_b.to_bits());
+    assert_ne!(nan_a.to_bits(), nan_c.to_bits());
     let batch = mk_batch(
         in_schema.clone(),
         1,
-        3,
-        vec![nan_a, nan_b, 6.0],
-        vec![true; 3],
+        4,
+        vec![nan_a, nan_b, nan_c, 6.0],
+        vec![true; 4],
     );
     let child = MockOp::new(in_schema, grid, vec![batch]);
 
@@ -451,20 +448,15 @@ fn should_distinguish_nan_and_value_by_bit_pattern() {
 
     let b = &outs[0];
     let finalised = op.finalized_schema().unwrap();
-    // Three distinct buckets by value_bits: two NaN variants + 6.
-    assert_eq!(b.series_count(), 3);
-    // All NaN buckets render with label `"NaN"` even though the bit
-    // patterns differ.
+    assert_eq!(b.series_count(), 2);
     let labels = value_labels(finalised, "version");
-    let nan_count = labels.iter().filter(|s| *s == "NaN").count();
-    assert_eq!(nan_count, 2);
-    // The sixth bucket is present.
-    assert!(labels.iter().any(|s| s == "6"));
-    // Every output cell at step 0 equals 1 (each bucket saw exactly
-    // one input).
-    for s in 0..3 {
-        assert_eq!(b.get(0, s), Some(1.0));
-    }
+    let nan = labels
+        .iter()
+        .position(|s| s == "NaN")
+        .expect("a NaN series");
+    let six = labels.iter().position(|s| s == "6").expect("a 6 series");
+    assert_eq!(b.get(0, nan), Some(3.0));
+    assert_eq!(b.get(0, six), Some(1.0));
 }
 
 #[test]

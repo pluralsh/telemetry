@@ -16,10 +16,9 @@
 //! Value-to-label formatting matches Prometheus' Go
 //! `FormatFloat(v, 'f', -1, 64)`: NaN → `"NaN"`, ±Inf → `"±Inf"`, `-0.0`
 //! → `"-0"`, finite values use the shortest round-trip decimal. Buckets
-//! key on `f64::to_bits()` internally so `+0.0` / `-0.0` and individual
-//! NaN bit patterns don't collide during hashing; label formatting then
-//! collapses all NaN patterns to `"NaN"` so the user-facing roster stays
-//! consistent.
+//! key on `f64::to_bits()` internally so `+0.0` / `-0.0` stay apart, with
+//! every NaN bit pattern keyed as one: Prometheus groups by the formatted
+//! label, so all NaNs share one `"NaN"` series.
 //!
 //! The optional [`GroupMap`] partitions inputs into `(group, value)`
 //! buckets; absent a group map, all inputs feed one synthetic group. The
@@ -49,13 +48,22 @@ pub use common::display::prometheus_float as format_value_label;
 
 /// Key into the `(group, value-bits)` intermediate map.
 ///
-/// `value_bits = f64::to_bits(v)`: distinguishes `+0.0` from `-0.0` and
-/// every NaN bit pattern. Label formatting later collapses all NaNs to
-/// the literal `"NaN"`.
+/// `value_bits = f64::to_bits(v)`: distinguishes `+0.0` from `-0.0`; every
+/// NaN keys as [`f64::NAN`], since all of them format as `"NaN"`.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct BucketKey {
     group: u32,
     value_bits: u64,
+}
+
+/// The bucket key of `value`: its bits, with every NaN as one.
+#[inline]
+fn value_key(value: f64) -> u64 {
+    if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
 }
 
 /// Per-bucket counts array — one entry per step in the output grid.
@@ -311,7 +319,7 @@ impl<C: Operator> CountValuesOp<C> {
                 };
                 let key = BucketKey {
                     group,
-                    value_bits: batch.values[cell].to_bits(),
+                    value_bits: value_key(batch.values[cell]),
                 };
                 let counts = match buckets.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),

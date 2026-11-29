@@ -11,13 +11,25 @@
 //! Anything off the support list is left for the coordinator to evaluate
 //! over raw samples, as without pushdown.
 //!
-//! | Aggregation   | Each shard returns          | Coordinator combines            |
-//! |---------------|-----------------------------|---------------------------------|
-//! | min, max, group | the same aggregation      | the same again                  |
-//! | sum           | sum, mixed groups           | sum, less mixed groups          |
-//! | count         | count                       | sum                             |
-//! | avg           | sum, count, mixed groups    | sum ÷ sum, less mixed groups    |
-//! | topk, bottomk | its local top k             | the top k of those              |
+//! | Aggregation   | Each shard returns                           | Coordinator combines            |
+//! |---------------|----------------------------------------------|---------------------------------|
+//! | min, max, group | the same aggregation                       | the same again                  |
+//! | sum           | sum, mixed groups, residual, max, min        | sum, less mixed groups          |
+//! | count         | count                                        | sum                             |
+//! | avg           | sum, count, mixed groups, residual, max, min | sum ÷ sum, less mixed groups    |
+//! | topk, bottomk | its local top k                              | the top k of those              |
+//!
+//! A shard's compensated (Kahan) sum loses its compensation when it is
+//! rounded to one `f64`, so adding rounded partials can differ from a sum
+//! over every series: in the last bits usually, but entirely when large
+//! values cancel across shards (`1e308` on one, `-1e308` on another). Each
+//! shard therefore also returns the rounding residual of its sum
+//! ([`Pushdown::residuals`]), which the coordinator adds into the same sum.
+//! Where an input's magnitude reaches [`HUGE`], a running sum can overflow
+//! depending on the order series are added in, and `avg` switches to an
+//! incremental mean: guard queries ([`Pushdown::guards`], the largest and
+//! smallest input) find such inputs, and the query is then evaluated over
+//! raw samples instead.
 //!
 //! `sum` and `avg` return nothing for a group that mixes floats and native
 //! histograms. A shard that sees such a group alone reports it as "mixed"
@@ -34,6 +46,10 @@ use promql_parser::parser::{self, Expr, LabelModifier};
 
 use crate::promql::plan::pushdown_selector_name;
 
+/// Smallest input magnitude for which a sum is evaluated over raw samples:
+/// below it, fewer than 2^23 inputs cannot overflow whatever their order.
+pub const HUGE: f64 = 1e301;
+
 /// What shards evaluate for one pushed-down aggregation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fragment {
@@ -42,6 +58,13 @@ pub struct Fragment {
     pub first_index: usize,
     /// Queries each shard evaluates over the whole step grid.
     pub queries: Vec<String>,
+    /// `(residual, sum)` partial indices: `residual` is evaluated as the
+    /// rounding residual of `sum`'s query, and its series are added into
+    /// `sum`'s.
+    pub residuals: Vec<(usize, usize)>,
+    /// Partial indices where any sample of magnitude [`HUGE`] or more means
+    /// the query is evaluated over raw samples instead.
+    pub guards: Vec<usize>,
 }
 
 /// A query with its pushed-down parts replaced.
@@ -59,6 +82,20 @@ impl Pushdown {
             .iter()
             .flat_map(|fragment| fragment.queries.iter().map(String::as_str))
             .collect()
+    }
+
+    /// Every fragment's `(residual, sum)` partial indices.
+    pub fn residuals(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.fragments
+            .iter()
+            .flat_map(|fragment| fragment.residuals.iter().copied())
+    }
+
+    /// Every fragment's guard partial indices.
+    pub fn guards(&self) -> impl Iterator<Item = usize> + '_ {
+        self.fragments
+            .iter()
+            .flat_map(|fragment| fragment.guards.iter().copied())
     }
 }
 
@@ -142,15 +179,27 @@ fn reprinted(expr: &Expr) -> Option<String> {
 
 fn rewrite(expr: &mut Expr, fragments: &mut Vec<Fragment>, next_index: &mut usize) {
     if let Expr::Aggregate(aggregate) = expr
-        && let Some((queries, combine)) = split_aggregate(aggregate)
+        && let Some(Split {
+            queries,
+            combine,
+            residuals,
+            guards,
+        }) = split_aggregate(aggregate)
     {
         let first_index = *next_index;
         *next_index += queries.len();
         let text = combine(first_index);
-        if let Ok(replacement) = parser::parse(&text) {
+        if let Ok(replacement) = parser::parse(&text)
+            && queries.iter().all(|query| parser::parse(query).is_ok())
+        {
             fragments.push(Fragment {
                 first_index,
                 queries,
+                residuals: residuals
+                    .into_iter()
+                    .map(|(residual, sum)| (first_index + residual, first_index + sum))
+                    .collect(),
+                guards: guards.into_iter().map(|g| first_index + g).collect(),
             });
             *expr = Expr::Paren(parser::ParenExpr {
                 expr: Box::new(replacement),
@@ -189,9 +238,29 @@ fn rewrite(expr: &mut Expr, fragments: &mut Vec<Fragment>, next_index: &mut usiz
 
 type Combine = Box<dyn Fn(usize) -> String>;
 
-/// The queries shards evaluate for `aggregate`, and the coordinator's
-/// replacement text given the index of the first partial.
-fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Combine)> {
+/// One aggregation's shard queries and the coordinator's replacement text
+/// given the index of the first partial; `residuals` and `guards` index
+/// `queries`, as [`Fragment`]'s do the partials.
+struct Split {
+    queries: Vec<String>,
+    combine: Combine,
+    residuals: Vec<(usize, usize)>,
+    guards: Vec<usize>,
+}
+
+impl Split {
+    fn plain(queries: Vec<String>, combine: Combine) -> Self {
+        Self {
+            queries,
+            combine,
+            residuals: Vec::new(),
+            guards: Vec::new(),
+        }
+    }
+}
+
+/// The queries shards evaluate for `aggregate`.
+fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<Split> {
     if !per_series(&aggregate.expr) || !has_selector(&aggregate.expr) {
         return None;
     }
@@ -205,7 +274,7 @@ fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Co
                 return None;
             }
             let queries = vec![format!("{op}{grouping}({inner})")];
-            Some((
+            Some(Split::plain(
                 queries,
                 Box::new(move |first| format!("{op}{grouping}({})", pd(first))),
             ))
@@ -214,24 +283,28 @@ fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Co
             if aggregate.param.is_some() {
                 return None;
             }
-            let queries = vec![format!("sum{grouping}({inner})"), mixed(&grouping, &inner)];
-            Some((
+            let sum = format!("sum{grouping}({inner})");
+            let [max, min] = guards(&inner);
+            let queries = vec![sum.clone(), mixed(&grouping, &inner), sum, max, min];
+            Some(Split {
                 queries,
-                Box::new(move |first| {
+                combine: Box::new(move |first| {
                     format!(
                         "sum{grouping}({}) unless sum{grouping}({})",
                         pd(first),
                         pd(first + 1)
                     )
                 }),
-            ))
+                residuals: vec![(2, 0)],
+                guards: vec![3, 4],
+            })
         }
         "count" => {
             if aggregate.param.is_some() {
                 return None;
             }
             let queries = vec![format!("count{grouping}({inner})")];
-            Some((
+            Some(Split::plain(
                 queries,
                 Box::new(move |first| format!("sum{grouping}({})", pd(first))),
             ))
@@ -242,14 +315,19 @@ fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Co
             if aggregate.param.is_some() || keeps_name(aggregate.modifier.as_ref()) {
                 return None;
             }
+            let sum = format!("sum{grouping}({inner})");
+            let [max, min] = guards(&inner);
             let queries = vec![
-                format!("sum{grouping}({inner})"),
+                sum.clone(),
                 format!("count{grouping}({inner})"),
                 mixed(&grouping, &inner),
+                sum,
+                max,
+                min,
             ];
-            Some((
+            Some(Split {
                 queries,
-                Box::new(move |first| {
+                combine: Box::new(move |first| {
                     format!(
                         "(sum{grouping}({}) / sum{grouping}({})) unless sum{grouping}({})",
                         pd(first),
@@ -257,7 +335,9 @@ fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Co
                         pd(first + 2)
                     )
                 }),
-            ))
+                residuals: vec![(3, 0)],
+                guards: vec![4, 5],
+            })
         }
         "topk" | "bottomk" => {
             let param = aggregate.param.as_deref()?;
@@ -266,7 +346,7 @@ fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Co
             };
             let k = k.val;
             let queries = vec![format!("{op}{grouping}({k}, {inner})")];
-            Some((
+            Some(Split::plain(
                 queries,
                 Box::new(move |first| format!("{op}{grouping}({k}, {})", pd(first))),
             ))
@@ -279,6 +359,13 @@ fn split_aggregate(aggregate: &parser::AggregateExpr) -> Option<(Vec<String>, Co
 /// native histograms there.
 fn mixed(grouping: &str, inner: &str) -> String {
     format!("count{grouping}({inner}) unless sum{grouping}({inner})")
+}
+
+/// The largest and smallest input: a sample of either whose magnitude
+/// reaches [`HUGE`] sends the query down the raw path. Aggregations, unlike
+/// `abs` or a comparison, never fail on inputs that differ only by name.
+fn guards(inner: &str) -> [String; 2] {
+    [format!("max({inner})"), format!("min({inner})")]
 }
 
 /// The ` by (...)`/` without (...)` clause, or `None` when a label needs
@@ -401,20 +488,35 @@ mod tests {
         assert_eq!(plan.fragments.len(), 2);
         let queries = plan.queries();
         assert_eq!(
-            (queries[0], queries[2]),
+            (queries[0], queries[5]),
             ("sum(rate(a[1m]))", "sum(rate(b[1m]))")
         );
         assert!(plan.query.contains("__pushdown_0"));
-        assert!(plan.query.contains("__pushdown_2"));
+        assert!(plan.query.contains("__pushdown_5"));
+        assert_eq!(plan.residuals().collect::<Vec<_>>(), vec![(2, 0), (7, 5)]);
+        assert_eq!(plan.guards().collect::<Vec<_>>(), vec![3, 4, 8, 9]);
     }
 
     #[test]
     fn sum_and_avg_report_mixed_groups() {
+        let plan = pushed("sum by (a) (x)");
         assert_eq!(
-            pushed("sum by (a) (x)").queries(),
-            vec!["sum by (a)(x)", "count by (a)(x) unless sum by (a)(x)"]
+            plan.queries(),
+            vec![
+                "sum by (a)(x)",
+                "count by (a)(x) unless sum by (a)(x)",
+                "sum by (a)(x)",
+                "max(x)",
+                "min(x)",
+            ]
         );
-        assert_eq!(pushed("avg(x)").queries().len(), 3);
+        assert_eq!(plan.residuals().collect::<Vec<_>>(), vec![(2, 0)]);
+        assert_eq!(plan.guards().collect::<Vec<_>>(), vec![3, 4]);
+        let plan = pushed("avg(x)");
+        assert_eq!(plan.queries().len(), 6);
+        assert_eq!(plan.residuals().collect::<Vec<_>>(), vec![(3, 0)]);
+        assert_eq!(plan.guards().collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(pushed("max(x)").residuals().count(), 0);
         assert_eq!(pushed("count without (a) (x)").queries().len(), 1);
     }
 

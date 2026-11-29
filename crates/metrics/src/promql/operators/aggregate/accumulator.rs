@@ -172,6 +172,27 @@ impl SumLanes {
             sum + self.c[at]
         }
     }
+
+    /// `(sum + c) - value(at)` exactly (Knuth's TwoSum), or `None` when it
+    /// is zero or the sum is not finite.
+    #[inline]
+    fn residual(&self, at: usize) -> Option<f64> {
+        two_sum_residual(self.sum[at], self.c[at])
+    }
+}
+
+/// The rounding error of `a + b`, so that `(a + b) + error == a + b`
+/// exactly; `None` when it is zero or the sum is not finite.
+#[inline]
+pub(crate) fn two_sum_residual(a: f64, b: f64) -> Option<f64> {
+    let s = a + b;
+    if !s.is_finite() {
+        return None;
+    }
+    let b_virtual = s - a;
+    let a_virtual = s - b_virtual;
+    let error = (a - a_virtual) + (b - b_virtual);
+    (error != 0.0 && error.is_finite()).then_some(error)
 }
 
 impl Lanes for SumLanes {
@@ -542,7 +563,7 @@ impl AccumGrid {
         const F64: usize = size_of::<f64>();
         match kind {
             AggregateKind::Count | AggregateKind::Group => COUNT,
-            AggregateKind::Sum => COUNT + 2 * F64,
+            AggregateKind::Sum | AggregateKind::SumResidual => COUNT + 2 * F64,
             AggregateKind::Avg => COUNT + 4 * F64 + size_of::<bool>(),
             AggregateKind::Min | AggregateKind::Max => COUNT + F64,
             AggregateKind::Stddev | AggregateKind::Stdvar => COUNT + 4 * F64,
@@ -591,7 +612,7 @@ impl AccumGrid {
             AggregateKind::Count | AggregateKind::Group => {
                 GridLanes::Count(CountLanes { count: count() })
             }
-            AggregateKind::Sum => GridLanes::Sum(SumLanes {
+            AggregateKind::Sum | AggregateKind::SumResidual => GridLanes::Sum(SumLanes {
                 count: count(),
                 sum: zeros(),
                 c: zeros(),
@@ -683,6 +704,9 @@ impl AccumGrid {
                 out.write(&l.count, |at| l.count[at] as f64)
             }
             (GridLanes::Count(l), _) => out.write(&l.count, |_| 1.0),
+            (GridLanes::Sum(l), AggregateKind::SumResidual) => {
+                out.write_some(&l.count, |at| l.residual(at))
+            }
             (GridLanes::Sum(l), _) => out.write(&l.count, |at| l.value(at)),
             (GridLanes::Avg(l), _) => out.write(&l.sum.count, |at| l.value(at)),
             (GridLanes::Min(l), _) => out.write(&l.count, |at| l.value[at]),
@@ -734,6 +758,11 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn write(self, count: &[u64], value: impl Fn(usize) -> f64) {
+        self.write_some(count, |at| Some(value(at)));
+    }
+
+    /// [`Self::write`], leaving the cells `value` maps to `None` untouched.
+    fn write_some(self, count: &[u64], value: impl Fn(usize) -> Option<f64>) {
         let width = self.groups.len();
         for (column, group) in self.groups.clone().enumerate() {
             for page in 0..self.pages.per_group {
@@ -743,9 +772,11 @@ impl Out<'_> {
                 let first = page * PAGE_STEPS;
                 for step in first..(first + PAGE_STEPS).min(self.step_count) {
                     let at = base + step - first;
-                    if count[at] > 0 {
+                    if count[at] > 0
+                        && let Some(v) = value(at)
+                    {
                         let idx = step * width + column;
-                        self.values[idx] = value(at);
+                        self.values[idx] = v;
                         self.validity.set(idx);
                     }
                 }
@@ -954,6 +985,9 @@ pub(crate) mod reference {
             match kind {
                 AggregateKind::Sum if self.sum.is_infinite() => self.sum,
                 AggregateKind::Sum => self.sum + self.c_sum,
+                AggregateKind::SumResidual => {
+                    super::two_sum_residual(self.sum, self.c_sum).unwrap_or(0.0)
+                }
                 AggregateKind::Avg if self.avg_incremental => self.avg_mean + self.c_avg_mean,
                 AggregateKind::Avg => self.sum / n + self.c_sum / n,
                 AggregateKind::Min => self.min,

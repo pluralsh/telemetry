@@ -192,10 +192,16 @@ def prometheus_comparator(
     ranked: bool = False,
     fused: bool = False,
     exp_labels: bool = False,
+    go_math: bool = False,
 ) -> None:
     try:
         _compare(oracle, impl, ranked=ranked)
     except (AssertionError, Mismatch) as error:
+        if go_math and go_math_quirk(str(error)):
+            raise Inconclusive(
+                "Go's math.Exp overflows short of the float range and its "
+                f"Log mishandles subnormals: {error}"
+            ) from error
         if fused and platform.machine() in ("arm64", "aarch64"):
             raise Inconclusive(
                 "Go may fuse multiply-adds on arm64, moving quantile weights and "
@@ -207,6 +213,33 @@ def prometheus_comparator(
                 f"the 1-ulp difference into a label: {error}"
             ) from error
         raise
+
+
+GO_MATH = re.compile(r"\b(exp|ln|log10)\(")
+_VALUES_DIFFER = re.compile(r"values differ: (\S+) != (\S+)")
+# Go's math.Exp returns +Inf from about x = 709.09 (exp ≈ 9e307) although the
+# float range ends at 709.78; its Log and Log10 treat subnormals as about
+# the smallest normal, answering at least these where the truth is lower.
+GO_EXP_FINITE_FROM = 8.9e307
+GO_LOG_FLOORS = ((-709.1, -708.39), (-307.96, -307.65))
+
+
+def go_math_quirk(detail: str) -> bool:
+    """Whether a mismatch's first differing value is one of Go's: `+Inf`
+    for a finite `exp` near the top of the range, or a subnormal's `ln` or
+    `log10` clamped near the smallest normal's."""
+    match = _VALUES_DIFFER.search(detail)
+    if match is None:
+        return False
+    try:
+        oracle, impl = float(match.group(1)), float(match.group(2))
+    except ValueError:
+        return False
+    if oracle == math.inf:
+        return math.isfinite(impl) and impl >= GO_EXP_FINITE_FROM
+    return math.isfinite(impl) and any(
+        low <= oracle <= high and impl < low for low, high in GO_LOG_FLOORS
+    )
 
 
 def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:
@@ -245,10 +278,15 @@ def _comparator(query: str):
     ranked = query.startswith(("topk", "bottomk"))
     fused = "quantile" in query or FUSED_ROUND.search(query) is not None
     exp_labels = "count_values" in query and "exp(" in query
-    if not (ranked or fused or exp_labels):
+    go_math = GO_MATH.search(query) is not None
+    if not (ranked or fused or exp_labels or go_math):
         return prometheus_comparator
     return functools.partial(
-        prometheus_comparator, ranked=ranked, fused=fused, exp_labels=exp_labels
+        prometheus_comparator,
+        ranked=ranked,
+        fused=fused,
+        exp_labels=exp_labels,
+        go_math=go_math,
     )
 
 

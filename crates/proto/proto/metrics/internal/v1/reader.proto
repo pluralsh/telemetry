@@ -194,6 +194,10 @@ message EvaluateRequest {
   int64 start_ms = 3;
   int64 end_ms = 4;
   int64 step_ms = 5;
+  // Indices of `queries`, each a `sum` aggregation, to answer with the
+  // rounding residual of that sum instead: the compensated sum less the
+  // `f64` it rounds to, present only where nonzero.
+  repeated uint32 sum_residuals = 6;
 }
 
 // One series' samples at step timestamps; a step with no sample is absent.

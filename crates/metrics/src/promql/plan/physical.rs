@@ -987,6 +987,7 @@ fn aggregate_projection(
     let reducer = matches!(
         kind,
         AggregateKind::Sum
+            | AggregateKind::SumResidual
             | AggregateKind::Avg
             | AggregateKind::Min
             | AggregateKind::Max

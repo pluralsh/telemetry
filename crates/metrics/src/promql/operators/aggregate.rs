@@ -101,6 +101,12 @@ const OUTPUT_CHUNK_CELLS: usize = 1 << 20;
 pub enum AggregateKind {
     /// Kahan-compensated.
     Sum,
+    /// What rounding [`Self::Sum`]'s compensated result to one `f64` lost,
+    /// so that `sum + residual` is the compensated sum exactly. Never parsed
+    /// from PromQL: a shard evaluates it for a pushed-down `sum`, so the
+    /// coordinator can add every shard's rounding back. A cell whose
+    /// residual is zero, or whose sum is not finite, is absent.
+    SumResidual,
     /// Overflow-resistant running mean.
     Avg,
     /// NaN-safe (NaN ignored when a real value exists).
@@ -631,7 +637,11 @@ impl<C: Operator> AggregateOp<C> {
 
         let accepts_histograms = matches!(
             self.kind,
-            AggregateKind::Sum | AggregateKind::Avg | AggregateKind::Count | AggregateKind::Group
+            AggregateKind::Sum
+                | AggregateKind::SumResidual
+                | AggregateKind::Avg
+                | AggregateKind::Count
+                | AggregateKind::Group
         );
         let Some(cells) = input.histograms.as_ref().filter(|_| accepts_histograms) else {
             return Ok(());
@@ -701,6 +711,8 @@ impl<C: Operator> AggregateOp<C> {
             let value = match self.kind {
                 AggregateKind::Count => Some(count as f64 + hist.count as f64),
                 AggregateKind::Group => Some(1.0),
+                // Histogram sums are exact to ship; only floats round.
+                AggregateKind::SumResidual => None,
                 // A group mixing floats and histograms has no sum.
                 _ if count > 0 => None,
                 _ => {
