@@ -20,6 +20,11 @@ FRAGMENTS = "telemetry_read_group_fragments"
 HEDGES = "telemetry_read_group_hedges_total"
 # Metrics only: PromQL pushdown outcomes and shard reads cut into time ranges.
 METRICS_COUNTERS = ("metrics_pushdown_total", "metrics_split_reads_total")
+# Readers poll their shards' manifests every 10s (SlateDB's default), each on
+# its own schedule, so a round visible through one replica can still be
+# missing from another that a fragment is sent to. Waiting one poll interval
+# after the round is visible anywhere lets every replica see it.
+SETTLE_S = 11.0
 # The group 0 replica the fuzzer reads through comes first.
 REPLICAS = ("0a", "0b", "1a", "1b")
 

@@ -428,6 +428,7 @@ class LogsFuzz(FuzzProduct, ColdProduct):
         self.split = self.impl_config == split.SPLIT
         if self.split:
             split.validate(self.name, config)
+            self.min_settle_s = split.SETTLE_S
         if config.object_store and self.storage != "s3":
             raise ValueError(
                 f"FUZZ_SCENARIO={config.scenario} requires FUZZ_LOGS_STORAGE=s3"

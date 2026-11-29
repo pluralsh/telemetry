@@ -113,18 +113,18 @@ impl ShardedMetrics {
             )
         }))
         .await?;
-        let huge = plan.guards().any(|index| {
+        // Prometheus keeps an `avg` finite by switching to an incremental
+        // mean once its sum overflows; a shard whose sum overflowed may have
+        // done so, which its sum partial no longer shows.
+        let overflowed = plan.means().any(|(sum, _)| {
             per_shard.iter().any(|shard| {
-                shard[index].iter().any(|series| {
-                    series
-                        .samples
-                        .iter()
-                        .any(|&(_, v)| v.abs() >= crate::pushdown::HUGE)
-                })
+                shard[sum]
+                    .iter()
+                    .any(|series| series.samples.iter().any(|&(_, v)| v.is_infinite()))
             })
         });
-        if huge {
-            ::metrics::counter!("metrics_pushdown_total", "result" => "huge_values").increment(1);
+        if overflowed {
+            ::metrics::counter!("metrics_pushdown_total", "result" => "overflow").increment(1);
             return Ok(None);
         }
         ::metrics::counter!("metrics_pushdown_total", "result" => "pushed").increment(1);
@@ -141,6 +141,10 @@ impl ShardedMetrics {
         for &(residual, sum) in &residuals {
             let lost = std::mem::take(&mut partials[residual]);
             partials[sum].extend(lost);
+        }
+        for (sum, count) in plan.means() {
+            let (sums, counts) = pick_two(&mut partials, sum, count);
+            scale_overflowing_means(sums, counts);
         }
         let partials = partials
             .into_iter()
@@ -360,5 +364,58 @@ impl ShardedMetrics {
             }
         }))
         .await
+    }
+}
+
+/// `&mut items[a]` and `&mut items[b]`, for distinct `a` and `b`.
+fn pick_two<T>(items: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
+    assert_ne!(a, b);
+    if a < b {
+        let (left, right) = items.split_at_mut(b);
+        (&mut left[a], &mut right[0])
+    } else {
+        let (left, right) = items.split_at_mut(a);
+        (&mut right[0], &mut left[b])
+    }
+}
+
+/// Where an `avg`'s shard sums (with their residuals) add up past the float
+/// range although none overflowed alone, divides those cells' sums and
+/// counts by the cell's total count: the quotient is unchanged and its sum
+/// stays finite, as Prometheus' incremental mean does.
+fn scale_overflowing_means(sums: &mut [RangeSample], counts: &mut [RangeSample]) {
+    use crate::util::kahan_inc;
+    use std::collections::HashMap;
+
+    let mut totals = HashMap::<(&Labels, i64), (f64, f64)>::new();
+    for series in sums.iter() {
+        for &(t, v) in &series.samples {
+            let (sum, c) = totals.entry((&series.labels, t)).or_default();
+            (*sum, *c) = kahan_inc(v, *sum, *c);
+        }
+    }
+    let overflowing = totals
+        .into_iter()
+        .filter(|(_, (sum, _))| sum.is_infinite())
+        .map(|((labels, t), _)| (labels.clone(), t))
+        .collect::<std::collections::HashSet<_>>();
+    if overflowing.is_empty() {
+        return;
+    }
+    let mut divisors = HashMap::<(Labels, i64), f64>::new();
+    for series in counts.iter() {
+        for &(t, n) in &series.samples {
+            let key = (series.labels.clone(), t);
+            if overflowing.contains(&key) {
+                *divisors.entry(key).or_default() += n;
+            }
+        }
+    }
+    for series in sums.iter_mut().chain(counts.iter_mut()) {
+        for (t, v) in &mut series.samples {
+            if let Some(n) = divisors.get(&(series.labels.clone(), *t)) {
+                *v /= n;
+            }
+        }
     }
 }

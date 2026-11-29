@@ -94,6 +94,9 @@ class FuzzProduct(ABC):
     # False when the oracle is an in-process model whose latency means nothing,
     # so reports leave out oracle latency and ratios.
     reference_latency: bool = True
+    # Least pause after a round is visible before it is queried, on top of
+    # FUZZ_SETTLE; see `split.SETTLE_S`.
+    min_settle_s: float = 0.0
     oracle_read: Endpoint
     oracle_write: Endpoint
     impl_read: Endpoint
@@ -362,8 +365,9 @@ class Runner:
         }
         if visible["oracle"] and not visible["impl"] and not self._out_of_time():
             self._diagnose(index, generated.probes)
-        if all(visible.values()) and self.config.settle_s:
-            time.sleep(min(self.config.settle_s, self.budget.remaining()))
+        settle_s = max(self.config.settle_s, self.product.min_settle_s)
+        if all(visible.values()) and settle_s:
+            time.sleep(min(settle_s, self.budget.remaining()))
         self.recorder.record_round(
             RoundRecord(
                 index=index,

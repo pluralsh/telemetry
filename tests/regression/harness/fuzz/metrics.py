@@ -431,6 +431,7 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
             )
         if self.impl_config == split.SPLIT:
             split.validate(self.name, config)
+            self.min_settle_s = split.SETTLE_S
         if self.storage == "local":
             write_url = read_url = STANDALONE_URL
         elif self.impl_config == "production":

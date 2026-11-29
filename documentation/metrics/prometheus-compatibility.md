@@ -131,9 +131,9 @@ a scalar literal):
 | Aggregation | Each shard returns | Coordinator combines |
 |---|---|---|
 | `min`, `max`, `group` | the same aggregation | the same again |
-| `sum` | `sum` and its rounding residual, groups it drops, `max`, `min` | `sum`, less groups any shard dropped |
+| `sum` | `sum` and its rounding residual, groups it drops | `sum`, less groups any shard dropped |
 | `count` | `count` | `sum` |
-| `avg` | `sum` and its rounding residual, `count`, groups it drops, `max`, `min` | `sum / sum`, less groups any shard dropped |
+| `avg` | `sum` and its rounding residual, `count`, groups it drops | `sum / sum`, less groups any shard dropped |
 | `topk`, `bottomk` (literal `k`) | its local top `k` | the top `k` of those |
 
 `sum` and `avg` drop a group that mixes floats and native histograms, so a
@@ -146,10 +146,14 @@ A shard's compensated sum loses its compensation when rounded to one float,
 so each shard also returns what that rounding lost, and the coordinator adds
 it into the same compensated sum; otherwise values that cancel across shards
 (`1e308` on one, `-1e308` on another) would take the small values with them.
-Whether a sum overflows, and when `avg` switches to Prometheus' incremental
-mean, depends on the order of the whole sum, so a query is evaluated over
-raw samples instead (`metrics_pushdown_total{result="huge_values"}`) when
-any input of a pushed `sum` or `avg` reaches a magnitude of `1e301`.
+
+Prometheus keeps `avg` finite when its sum overflows by switching to an
+incremental mean. Where the shards' sums overflow only once combined, the
+coordinator divides each shard's sum and count by the total count before
+dividing them, which gives the same mean. A shard whose own sum overflowed
+may have switched to the incremental mean, which its partial no longer
+shows, so such a query is evaluated over raw samples instead
+(`metrics_pushdown_total{result="overflow"}`).
 
 Everything else takes the unchanged path: `stddev`, `stdvar` (combining them
 from sums of squares loses all precision when a group's mean is large next to
@@ -161,11 +165,14 @@ the division runs on the coordinator. A query whose data window contains a
 routing-epoch cutover is not pushed down at all, because a series moved by a
 scale-up has samples on two shards.
 
-Results can differ from the unpushed path in two ways: `avg` divides the
+Results can differ from the unpushed path in three ways: `avg` divides the
 combined sum once instead of adding the sum's and the compensation's
 quotients, which can change the last bit (compare with a relative
-tolerance, as Mimir does), and `topk`/`bottomk` break ties between equal
-values by the order partials arrive in.
+tolerance, as Mimir does); `topk`/`bottomk` break ties between equal values
+by the order partials arrive in; and near the top of the float range
+(magnitudes around `1e308`), whether a `sum` overflows mid-way depends on
+the order series are added in, which partials do not keep, so a pushed sum
+can be finite where Prometheus returns `±Inf`, or the reverse.
 
 Enable pushdown only once every reader runs a version that serves the
 `Evaluate` RPC; an older replica answers it `UNIMPLEMENTED` and fails the

@@ -1153,6 +1153,12 @@ async fn pushed_down_queries_answer_like_raw_evaluation() {
             meta_cache: None,
             disk: Default::default(),
         },
+        // Range results would otherwise come from the cache the other
+        // mode's run filled, as both modes answer one query text.
+        query_cache: crate::config::QueryCacheConfig {
+            result_cache_enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let options = ShardingOptions::new(2, DEFAULT_IO_CONCURRENCY_LIMIT).unwrap();
@@ -1469,8 +1475,9 @@ fn series_in_namespace_on_shard(
 
 /// Shards round their compensated sums to one `f64`; what that loses must
 /// reach the coordinator, or sums that cancel across shards come out wrong
-/// (here 0 instead of 2). Inputs near overflow are summed over raw samples,
-/// since only the order of the whole sum decides whether it overflows.
+/// (here 0 instead of 2). An `avg` whose sum overflows stays finite, as
+/// Prometheus' incremental mean does, whether the shards' sums overflow
+/// together or one overflows alone.
 #[tokio::test]
 async fn pushed_down_sums_keep_what_shard_rounding_loses() {
     use std::sync::atomic::Ordering;
@@ -1486,6 +1493,12 @@ async fn pushed_down_sums_keep_what_shard_rounding_loses() {
             block_cache: None,
             meta_cache: None,
             disk: Default::default(),
+        },
+        // Range results would otherwise come from the cache the other
+        // mode's run filled, as both modes answer one query text.
+        query_cache: crate::config::QueryCacheConfig {
+            result_cache_enabled: false,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1510,10 +1523,13 @@ async fn pushed_down_sums_keep_what_shard_rounding_loses() {
         ("cancel", 0, 1.0),
         ("cancel", 1, -1e16),
         ("cancel", 1, 1.0),
-        // A finite mean whose sum overflows.
+        // A finite mean whose sum overflows on shard 1 alone.
         ("huge", 0, 1e308),
         ("huge", 1, 1e308),
         ("huge", 1, 1e308),
+        // A finite mean whose shard sums overflow only together.
+        ("apart", 0, 1e308),
+        ("apart", 1, 1e308),
     ]
     .into_iter()
     .enumerate()
@@ -1566,6 +1582,8 @@ async fn pushed_down_sums_keep_what_shard_rounding_loses() {
         ("avg(cancel)", 0.5),
         ("sum(huge)", f64::INFINITY),
         ("avg(huge)", 1e308),
+        ("sum(apart)", f64::INFINITY),
+        ("avg(apart)", 1e308),
     ] {
         for pushdown in [false, true] {
             coordinator.set_pushdown(pushdown);

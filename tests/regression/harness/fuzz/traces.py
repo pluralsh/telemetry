@@ -361,6 +361,7 @@ class TracesFuzz(FuzzProduct, ColdProduct):
             raise ValueError(f"FUZZ_TRACES_CONFIG must be one of {IMPL_CONFIGS}")
         if self.impl_config == split.SPLIT:
             split.validate(self.name, config)
+            self.min_settle_s = split.SETTLE_S
             self.readers = SPLIT_URLS
         else:
             self.readers = {"traces-reader": READER_URL}
