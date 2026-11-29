@@ -215,19 +215,23 @@ def prometheus_comparator(
         raise
 
 
-GO_MATH = re.compile(r"\b(exp|ln|log10)\(")
+GO_MATH = re.compile(r"\b(exp|ln|log10)\(|\^")
 _VALUES_DIFFER = re.compile(r"values differ: (\S+) != (\S+)")
 # Go's math.Exp returns +Inf from about x = 709.09 (exp ≈ 9e307) although the
 # float range ends at 709.78; its Log and Log10 treat subnormals as about
 # the smallest normal, answering at least these where the truth is lower.
 GO_EXP_FINITE_FROM = 8.9e307
 GO_LOG_FLOORS = ((-709.1, -708.39), (-307.96, -307.65))
+# math.Pow(x, y) goes through that Log too: for the generated subnormal
+# 5e-324 its answer's log is Go's ln(5e-324) where the truth's is ln(5e-324).
+GO_POW_SUBNORMAL = 744.4400719213812 / 709.0895657128241
 
 
 def go_math_quirk(detail: str) -> bool:
     """Whether a mismatch's first differing value is one of Go's: `+Inf`
     for a finite `exp` near the top of the range, or a subnormal's `ln` or
-    `log10` clamped near the smallest normal's."""
+    `log10` clamped near the smallest normal's, or a power of `5e-324`
+    computed through that clamped log."""
     match = _VALUES_DIFFER.search(detail)
     if match is None:
         return False
@@ -237,9 +241,14 @@ def go_math_quirk(detail: str) -> bool:
         return False
     if oracle == math.inf:
         return math.isfinite(impl) and impl >= GO_EXP_FINITE_FROM
-    return math.isfinite(impl) and any(
-        low <= oracle <= high and impl < low for low, high in GO_LOG_FLOORS
-    )
+    if not math.isfinite(impl):
+        return False
+    if any(low <= oracle <= high and impl < low for low, high in GO_LOG_FLOORS):
+        return True
+    if 0 < oracle < math.inf and impl > 0 and oracle != 1 and impl != 1:
+        ratio = math.log(impl) / math.log(oracle)
+        return math.isclose(ratio, GO_POW_SUBNORMAL, rel_tol=1e-6)
+    return False
 
 
 def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:

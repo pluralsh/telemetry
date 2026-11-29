@@ -634,6 +634,9 @@ def test_cpu_layout_stays_inside_its_lane() -> None:
         # ln and log10 of 5e-324.
         ("query: values differ: -709.0895657128241 != -744.4400719213812", True),
         ("query: values differ: -307.9536855642528 != -323.3062153431158", True),
+        # 5e-324 ^ 1e-9, through Go's ln(5e-324).
+        ("query: values differ: 0.9999992909106857 != 0.9999992555602052", True),
+        ("query: values differ: 0.9999992909106857 != 0.9999992", False),
         ("query: values differ: inf != 1e300", False),
         ("query: values differ: inf != inf", False),
         ("query: values differ: -709.0895657128241 != -700.0", False),
