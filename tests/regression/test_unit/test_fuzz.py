@@ -21,7 +21,12 @@ from harness.fuzz.config import (
 )
 from harness.fuzz.cpus import CpuLayout, lane_ranges
 from harness.fuzz.logs import PUSH_BYTES, LogsFuzz, _grouped_positional
-from harness.fuzz.metrics import MetricsFuzz, go_math_quirk, mqe_duplicate_series_quirk
+from harness.fuzz.metrics import (
+    MetricsFuzz,
+    go_math_quirk,
+    matcher_label,
+    mqe_duplicate_series_quirk,
+)
 from harness.fuzz.rand import derive, quote, regex_escape
 from harness.fuzz.runner import (
     ORACLE_ANSWERS,
@@ -646,3 +651,10 @@ def test_cpu_layout_stays_inside_its_lane() -> None:
 )
 def test_go_math_quirks_are_recognised(detail: str, quirk: bool) -> None:
     assert go_math_quirk(detail) is quirk
+
+
+@pytest.mark.parametrize(
+    "matcher", ['service="a"', 'service!="a"', 'service=~"a|b"', 'service!~"a|b"']
+)
+def test_matcher_label_reads_every_operator(matcher: str) -> None:
+    assert matcher_label(matcher) == "service"

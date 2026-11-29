@@ -251,6 +251,15 @@ def go_math_quirk(detail: str) -> bool:
     return False
 
 
+_MATCHER_LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def matcher_label(matcher: str) -> str:
+    """The label a matcher such as `a!~"x"` constrains."""
+    match = _MATCHER_LABEL.match(matcher)
+    return match.group(0) if match else matcher
+
+
 def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:
     expected = json_body(oracle)
     actual = json_body(impl)
@@ -1458,9 +1467,8 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
         matchers = [f"fuzz_run={quote(self.config.run_id)}"]
         for _ in range(weighted(rng, [(4, 0), (4, 1), (2, 2), (0.5, 3)])):
             matcher = self._matcher(rng)
-            label = matcher.split("=", 1)[0].rstrip("!")
             if distinct and any(
-                m.split("=", 1)[0].rstrip("!") == label for m in matchers
+                matcher_label(m) == matcher_label(matcher) for m in matchers
             ):
                 continue
             matchers.append(matcher)
