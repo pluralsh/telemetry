@@ -112,7 +112,10 @@ resolves to both replicas. Those configs force splitting on
 writer 0 and reads through `-0a`. Readers poll their shards' manifests every
 10s, each on its own schedule, and a split read can send a fragment to a
 replica that has not yet seen a round `-0a` shows, so each round settles at
-least 11s after it is visible before it is queried. At the end of the run the harness scrapes
+least 11s after it is visible before it is queried. Pushed-down `sum` and
+`avg` add values in another order than Prometheus, so a Metrics `sum`/`avg`
+case whose first differing values are both infinite, NaN or past `1e300` is
+`inconclusive` there. At the end of the run the harness scrapes
 every replica's `/metrics` and records
 `telemetry_read_group_split_decisions_total` by reason,
 `telemetry_read_group_fragments` (`_count` split reads, `_sum` fragments),

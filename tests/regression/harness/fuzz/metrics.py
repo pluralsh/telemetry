@@ -193,10 +193,16 @@ def prometheus_comparator(
     fused: bool = False,
     exp_labels: bool = False,
     go_math: bool = False,
+    pushdown: bool = False,
 ) -> None:
     try:
         _compare(oracle, impl, ranked=ranked)
     except (AssertionError, Mismatch) as error:
+        if pushdown and near_float_limit(str(error)):
+            raise Inconclusive(
+                "pushed-down sums near the float limit overflow depending on "
+                f"the order they are added in: {error}"
+            ) from error
         if go_math and go_math_quirk(str(error)):
             raise Inconclusive(
                 "Go's math.Exp overflows short of the float range and its "
@@ -260,6 +266,29 @@ def matcher_label(matcher: str) -> str:
     return match.group(0) if match else matcher
 
 
+# Where pushdown is on, sum and avg add partials, and coordinators add groups,
+# in another order than Prometheus does, so whether a sum near the top of the
+# float range overflows to ±Inf (or meets the opposite infinity as NaN) can
+# differ; documentation/metrics/prometheus-compatibility.md.
+PUSHED_AGGREGATION = re.compile(r"\b(sum|avg)\b")
+NEAR_FLOAT_LIMIT = 1e300
+
+
+def near_float_limit(detail: str) -> bool:
+    """Whether a mismatch's first differing values are both infinite, NaN or
+    at least `NEAR_FLOAT_LIMIT` in magnitude."""
+    match = _VALUES_DIFFER.search(detail)
+    if match is None:
+        return False
+    try:
+        values = [float(match.group(1)), float(match.group(2))]
+    except ValueError:
+        return False
+    return all(
+        not math.isfinite(value) or abs(value) >= NEAR_FLOAT_LIMIT for value in values
+    )
+
+
 def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:
     expected = json_body(oracle)
     actual = json_body(impl)
@@ -292,12 +321,13 @@ def _compare(oracle: Exchange, impl: Exchange, *, ranked: bool) -> None:
         assert_query_equivalent("query", _ranked(expected), _ranked(actual))
 
 
-def _comparator(query: str):
+def _comparator(query: str, *, pushdown: bool = False):
     ranked = query.startswith(("topk", "bottomk"))
     fused = "quantile" in query or FUSED_ROUND.search(query) is not None
     exp_labels = "count_values" in query and "exp(" in query
     go_math = GO_MATH.search(query) is not None
-    if not (ranked or fused or exp_labels or go_math):
+    pushdown = pushdown and PUSHED_AGGREGATION.search(query) is not None
+    if not (ranked or fused or exp_labels or go_math or pushdown):
         return prometheus_comparator
     return functools.partial(
         prometheus_comparator,
@@ -305,6 +335,7 @@ def _comparator(query: str):
         fused=fused,
         exp_labels=exp_labels,
         go_math=go_math,
+        pushdown=pushdown,
     )
 
 
@@ -1380,7 +1411,7 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
                 Request(
                     "GET", "/api/v1/query", (("query", query), ("time", f"{at:.3f}"))
                 ),
-                _comparator(query),
+                _comparator(query, pushdown=self.impl_config == split.SPLIT),
                 oracle_quirk=self._oracle_quirk,
             )
         if kind == "range":
@@ -1400,7 +1431,7 @@ class MetricsFuzz(FuzzProduct, ColdProduct):
                         ("step", str(step)),
                     ),
                 ),
-                _comparator(query),
+                _comparator(query, pushdown=self.impl_config == split.SPLIT),
                 oracle_quirk=self._oracle_quirk,
             )
         # Prometheus answers series/label lookups at head-block granularity, so

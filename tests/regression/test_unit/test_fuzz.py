@@ -26,6 +26,7 @@ from harness.fuzz.metrics import (
     go_math_quirk,
     matcher_label,
     mqe_duplicate_series_quirk,
+    near_float_limit,
 )
 from harness.fuzz.rand import derive, quote, regex_escape
 from harness.fuzz.runner import (
@@ -658,3 +659,18 @@ def test_go_math_quirks_are_recognised(detail: str, quirk: bool) -> None:
 )
 def test_matcher_label_reads_every_operator(matcher: str) -> None:
     assert matcher_label(matcher) == "service"
+
+
+@pytest.mark.parametrize(
+    ("detail", "near"),
+    [
+        ("query: values differ: inf != nan", True),
+        ("query: values differ: -inf != 1e308", True),
+        ("query: values differ: 1.2e301 != 3e300", True),
+        ("query: values differ: inf != 5.0", False),
+        ("query: values differ: 1.0 != 2.0", False),
+        ("query: result count differs: expected 7, got 8", False),
+    ],
+)
+def test_near_float_limit(detail: str, near: bool) -> None:
+    assert near_float_limit(detail) is near
