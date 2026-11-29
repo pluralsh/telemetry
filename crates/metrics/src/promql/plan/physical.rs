@@ -510,8 +510,12 @@ where
             Ok(wrap_op(Box::new(op), "ConstScalar", ctx))
         }
         LogicalPlan::Precomputed(data) => {
-            let op = crate::promql::operators::precomputed::PrecomputedOp::new(&data.0, grid)
-                .map_err(|error| PlanError::UnsupportedExpression(error.to_string()))?;
+            let op = crate::promql::operators::precomputed::PrecomputedOp::new(
+                &data.0,
+                grid,
+                reservation.clone(),
+            )
+            .map_err(map_construct_err)?;
             Ok(wrap_op(Box::new(op), "Precomputed", ctx))
         }
         LogicalPlan::Time => {

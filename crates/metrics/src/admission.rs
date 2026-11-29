@@ -166,6 +166,12 @@ impl QueryAdmission {
         }
     }
 
+    /// A reservation for evaluating a shard read served to another reader
+    /// group: one query's cap, drawn from the shared budget.
+    pub(crate) fn shard_read_reservation(&self) -> MemoryReservation {
+        self.budget.child(self.max_query_memory)
+    }
+
     /// Waits for a slot to serve a shard read to another reader group.
     pub(crate) async fn admit_shard_read(&self) -> Result<OwnedSemaphorePermit, QueryError> {
         let deadline = Instant::now() + self.queue_timeout;

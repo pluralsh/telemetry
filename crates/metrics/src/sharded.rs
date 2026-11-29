@@ -499,7 +499,7 @@ impl ShardedMetrics {
                 async move {
                     let _inflight = InflightGuard::new(&self.inflight);
                     let (query, plan, ranges) = match self
-                        .pushdown(namespace, query, (at_ms, at_ms, 0), ranges)
+                        .pushdown(namespace, query, (at_ms, at_ms, 0), ranges, &reservation)
                         .await?
                     {
                         Some(pushed) => {
@@ -720,7 +720,13 @@ impl ShardedMetrics {
                 async move {
                     let _inflight = InflightGuard::new(&self.inflight);
                     let (query, plan, ranges) = match self
-                        .pushdown(namespace, query, (start_ms, end_ms, step_ms), ranges)
+                        .pushdown(
+                            namespace,
+                            query,
+                            (start_ms, end_ms, step_ms),
+                            ranges,
+                            &reservation,
+                        )
                         .await?
                     {
                         Some(pushed) => {

@@ -12,7 +12,7 @@ use crate::histogram::FloatHistogram;
 use crate::model::{Labels, RangeSample};
 
 use super::super::batch::{BitSet, HistogramCells, SchemaRef, SeriesSchema, StepBatch};
-use super::super::memory::QueryError;
+use super::super::memory::{MemoryReservation, QueryError};
 use super::super::operator::{Operator, OperatorSchema, StepGrid};
 
 /// Partial series from every shard for one pushed-down subtree. Series from
@@ -33,13 +33,32 @@ impl PartialEq for PrecomputedRef {
     }
 }
 
+/// Emits the partials as one batch over the whole grid. Its buffers are
+/// charged to the query's reservation for as long as the operator lives.
 pub struct PrecomputedOp {
     schema: OperatorSchema,
     batch: Option<StepBatch>,
+    reservation: MemoryReservation,
+    bytes: usize,
+}
+
+/// Bytes of a dense batch of `cells`: a value, a histogram slot and a
+/// validity bit per cell.
+fn grid_bytes(cells: usize) -> usize {
+    let per_cell = std::mem::size_of::<f64>() + std::mem::size_of::<Option<Arc<FloatHistogram>>>();
+    cells.saturating_mul(per_cell).saturating_add(
+        cells
+            .div_ceil(64)
+            .saturating_mul(std::mem::size_of::<u64>()),
+    )
 }
 
 impl PrecomputedOp {
-    pub fn new(data: &PrecomputedSeries, grid: StepGrid) -> Result<Self, QueryError> {
+    pub fn new(
+        data: &PrecomputedSeries,
+        grid: StepGrid,
+        reservation: MemoryReservation,
+    ) -> Result<Self, QueryError> {
         let step_count = grid.step_count;
         let step_timestamps: Arc<[i64]> = (0..step_count)
             .map(|i| grid.start_ms + i as i64 * grid.step_ms)
@@ -50,7 +69,16 @@ impl PrecomputedOp {
         let fingerprints: Arc<[u128]> = (0..series_count as u128).collect();
         let schema_series = Arc::new(SeriesSchema::new(labels, fingerprints));
         let schema = OperatorSchema::new(SchemaRef::Static(schema_series.clone()), grid);
-        let cells = step_count * series_count;
+        let cells = step_count.saturating_mul(series_count);
+        let bytes = grid_bytes(cells);
+        reservation.try_grow(bytes)?;
+        // Released on drop from here on, including when a sample is rejected.
+        let mut op = Self {
+            schema,
+            batch: None,
+            reservation,
+            bytes,
+        };
         let mut values = vec![0.0; cells];
         let mut validity = BitSet::with_len(cells);
         let mut histograms: HistogramCells = vec![None; cells];
@@ -80,7 +108,7 @@ impl PrecomputedOp {
                 histograms[cell] = Some(Arc::<FloatHistogram>::clone(histogram));
             }
         }
-        let batch = (step_count > 0 && series_count > 0).then(|| {
+        op.batch = (step_count > 0 && series_count > 0).then(|| {
             StepBatch::new(
                 step_timestamps,
                 0..step_count,
@@ -91,7 +119,13 @@ impl PrecomputedOp {
             )
             .with_histograms(histograms)
         });
-        Ok(Self { schema, batch })
+        Ok(op)
+    }
+}
+
+impl Drop for PrecomputedOp {
+    fn drop(&mut self) {
+        self.reservation.release(self.bytes);
     }
 }
 

@@ -236,7 +236,7 @@ impl TracesShardClient for GrpcTracesShards {
         &self,
         requests: Vec<pb::TraceQlRequest>,
         local: Option<LocalRun<'_>>,
-    ) -> plural_traces::Result<Vec<pb::TraceQlResponse>> {
+    ) -> plural_traces::Result<Vec<plural_traces::Result<pb::TraceQlResponse>>> {
         let Some(first) = requests.first() else {
             return Ok(Vec::new());
         };
@@ -256,8 +256,8 @@ impl TracesShardClient for GrpcTracesShards {
             .collect::<Vec<_>>();
         let groups = &self.groups;
         let requests = &requests;
-        groups
-            .fan_out(shard, &keys, |index, replica| async move {
+        let runs = groups
+            .fan_out_each(shard, &keys, |index, replica| async move {
                 let request = requests[index].clone();
                 if replica.is_self {
                     let local = local.ok_or_else(|| Status::internal("no local run"))?;
@@ -270,7 +270,11 @@ impl TracesShardClient for GrpcTracesShards {
                     .map(Response::into_inner)
             })
             .await
-            .map_err(status_error)
+            .map_err(status_error)?;
+        Ok(runs
+            .into_iter()
+            .map(|run| run.map_err(status_error))
+            .collect())
     }
 }
 

@@ -464,6 +464,26 @@ impl ReadGroups {
         F: Fn(usize, Replica) -> Fut,
         Fut: Future<Output = Result<T, Status>> + Send,
     {
+        self.fan_out_each(shard, keys, run)
+            .await?
+            .into_iter()
+            .collect()
+    }
+
+    /// [`Self::fan_out`], returning each fragment's outcome rather than
+    /// failing the read on the first failed fragment, for callers that may
+    /// not need every fragment. Fails only when the group has no replicas.
+    pub async fn fan_out_each<T, F, Fut>(
+        &self,
+        shard: ShardId,
+        keys: &[u64],
+        run: F,
+    ) -> Result<Vec<Result<T, Status>>, Status>
+    where
+        T: Send,
+        F: Fn(usize, Replica) -> Fut,
+        Fut: Future<Output = Result<T, Status>> + Send,
+    {
         let replicas = if shard == self.local {
             self.local_group().await?
         } else {
@@ -504,7 +524,7 @@ impl ReadGroups {
             }
         });
         ::metrics::histogram!("telemetry_read_group_fragments").record(keys.len() as f64);
-        futures::future::try_join_all(fragments).await
+        Ok(futures::future::join_all(fragments).await)
     }
 }
 

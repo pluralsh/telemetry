@@ -22,9 +22,7 @@ use crate::promql::operators::precomputed::{PrecomputedRef, PrecomputedSeries};
 use crate::remote::{
     histogram_from_wire, histogram_to_wire, labels_from_wire, labels_to_wire, shard_read,
 };
-use crate::tsdb::{
-    DEFAULT_MEMORY_CAP_BYTES, duration_to_ms, execute_query_source, query_value_to_range_samples,
-};
+use crate::tsdb::{duration_to_ms, execute_query_source, query_value_to_range_samples};
 use crate::{Labels, Namespace, QueryError, RangeSample};
 use proto::metrics::internal::v1 as pb;
 
@@ -69,6 +67,7 @@ impl ShardedMetrics {
         query: &str,
         (start_ms, end_ms, step_ms): (i64, i64, i64),
         ranges: &[(i64, i64)],
+        reservation: &MemoryReservation,
     ) -> Result<Option<PushedDown>, QueryError> {
         if !self.pushdown.load(Ordering::Relaxed) {
             return Ok(None);
@@ -110,6 +109,7 @@ impl ShardedMetrics {
                 (&queries, &sum_residuals),
                 (start_ms, end_ms, step_ms),
                 ranges,
+                reservation,
             )
         }))
         .await?;
@@ -198,6 +198,7 @@ impl ShardedMetrics {
         (queries, sum_residuals): (&[String], &[u32]),
         (start_ms, end_ms, step_ms): (i64, i64, i64),
         ranges: &[(i64, i64)],
+        reservation: &MemoryReservation,
     ) -> Result<Vec<Vec<RangeSample>>, QueryError> {
         let client = self.remote.get().expect("pushdown requires a shard client");
         let steps = if step_ms > 0 {
@@ -236,11 +237,15 @@ impl ShardedMetrics {
             None => vec![request(0, steps)],
         };
         let responses = if is_local && requests.len() == 1 {
-            vec![self.serve_evaluate_local(&requests[0]).await?]
+            vec![
+                self.serve_evaluate_local(&requests[0], reservation.clone())
+                    .await?,
+            ]
         } else {
             let run_local = |request: pb::EvaluateRequest| {
                 use futures::FutureExt;
-                async move { self.serve_evaluate_local(&request).await }.boxed()
+                let reservation = reservation.clone();
+                async move { self.serve_evaluate_local(&request, reservation).await }.boxed()
             };
             let local: Option<crate::remote::LocalEvaluation<'_>> =
                 is_local.then_some(&run_local as _);
@@ -285,6 +290,7 @@ impl ShardedMetrics {
     async fn serve_evaluate_local(
         &self,
         request: &pb::EvaluateRequest,
+        reservation: MemoryReservation,
     ) -> Result<pb::EvaluateResponse, QueryError> {
         let (shard, namespace, ranges) = self.served_read(request.read.clone()).await?;
         let results = self
@@ -294,6 +300,7 @@ impl ShardedMetrics {
                 (&request.queries, &request.sum_residuals),
                 (request.start_ms, request.end_ms, request.step_ms),
                 &ranges,
+                reservation,
             )
             .await?;
         Ok(pb::EvaluateResponse {
@@ -325,11 +332,13 @@ impl ShardedMetrics {
         request: pb::EvaluateRequest,
     ) -> Result<pb::EvaluateResponse, QueryError> {
         let _permit = self.admit_shard_read().await?;
-        self.serve_evaluate_local(&request).await
+        let reservation = self.admission.shard_read_reservation();
+        self.serve_evaluate_local(&request, reservation).await
     }
 
     /// Each of `queries` evaluated over shard `shard`'s own series; those
-    /// `sum_residuals` indexes as the rounding residual of their `sum`.
+    /// `sum_residuals` indexes as the rounding residual of their `sum`. The
+    /// queries run at once and share `reservation`, one query's limit.
     async fn evaluate_on_shard(
         &self,
         shard: ShardId,
@@ -337,6 +346,7 @@ impl ShardedMetrics {
         (queries, sum_residuals): (&[String], &[u32]),
         (start_ms, end_ms, step_ms): (i64, i64, i64),
         ranges: &[(i64, i64)],
+        reservation: MemoryReservation,
     ) -> Result<Vec<Vec<RangeSample>>, QueryError> {
         let options = crate::QueryOptions::default();
         let lookback = duration_to_ms(options.lookback_delta);
@@ -351,15 +361,10 @@ impl ShardedMetrics {
                 })
                 .with_sum_residual(sum_residuals.contains(&(index as u32)));
             let source = Arc::clone(&source);
+            let reservation = reservation.clone();
             async move {
-                let outcome = execute_query_source(
-                    query,
-                    source,
-                    plan,
-                    instant,
-                    MemoryReservation::new(DEFAULT_MEMORY_CAP_BYTES),
-                )
-                .await?;
+                let outcome =
+                    execute_query_source(query, source, plan, instant, reservation).await?;
                 query_value_to_range_samples(outcome.value)
             }
         }))

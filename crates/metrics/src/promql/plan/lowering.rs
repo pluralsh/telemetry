@@ -85,7 +85,11 @@ pub fn pushdown_selector_name(index: usize) -> String {
     format!("{PUSHDOWN_PREFIX}{index}")
 }
 
-const PUSHDOWN_PREFIX: &str = "__pushdown_";
+/// Prefix of the selectors standing for pushed-down subtrees. They are only
+/// read as such in a query carrying [`LoweringContext::precomputed`], and a
+/// query that mentions the prefix itself is never pushed down, so a metric
+/// with such a name is read from storage as any other.
+pub const PUSHDOWN_PREFIX: &str = "__pushdown_";
 
 impl PartialEq for LoweringContext {
     fn eq(&self, other: &Self) -> bool {
@@ -206,7 +210,9 @@ pub fn into_sum_residual(plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
 
 pub fn lower(expr: &parser::Expr, ctx: &LoweringContext) -> Result<LogicalPlan, PlanError> {
     match expr {
-        parser::Expr::VectorSelector(vs) if vs.name.as_deref().is_some_and(is_pushdown_name) => {
+        parser::Expr::VectorSelector(vs)
+            if !ctx.precomputed.is_empty() && vs.name.as_deref().is_some_and(is_pushdown_name) =>
+        {
             let index = vs
                 .name
                 .as_deref()

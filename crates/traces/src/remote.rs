@@ -62,21 +62,24 @@ pub trait TracesShardClient: Send + Sync + 'static {
     }
 
     /// Evaluates each of `requests`, runs of one shard's candidate traces,
-    /// and returns the responses in request order. `local` runs a request on
-    /// this reader's own shard in process; the transport decides which
-    /// requests run there.
+    /// and returns each run's outcome in request order, so a caller can
+    /// ignore the failures of runs it turns out not to need. `local` runs a
+    /// request on this reader's own shard in process; the transport decides
+    /// which requests run there.
     async fn traceql_runs(
         &self,
         requests: Vec<pb::TraceQlRequest>,
         local: Option<LocalRun<'_>>,
-    ) -> Result<Vec<pb::TraceQlResponse>> {
-        futures::future::try_join_all(requests.into_iter().map(|request| async move {
-            match local {
-                Some(local) => local(request).await,
-                None => self.traceql(request).await,
-            }
-        }))
-        .await
+    ) -> Result<Vec<Result<pb::TraceQlResponse>>> {
+        Ok(
+            futures::future::join_all(requests.into_iter().map(|request| async move {
+                match local {
+                    Some(local) => local(request).await,
+                    None => self.traceql(request).await,
+                }
+            }))
+            .await,
+        )
     }
 }
 

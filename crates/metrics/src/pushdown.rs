@@ -48,7 +48,7 @@
 
 use promql_parser::parser::{self, Expr, LabelModifier};
 
-use crate::promql::plan::pushdown_selector_name;
+use crate::promql::plan::{PUSHDOWN_PREFIX, pushdown_selector_name};
 
 /// What shards evaluate for one pushed-down aggregation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +156,10 @@ const PER_SERIES_FUNCTIONS: &[&str] = &[
 /// the query uses `@`, whose start/end pinning depends on the whole query's
 /// range.
 pub fn plan(query: &str) -> Option<Pushdown> {
+    // Its own selectors could be taken for the partials' placeholders.
+    if query.contains(PUSHDOWN_PREFIX) {
+        return None;
+    }
     let mut expr = parser::parse(query).ok()?;
     if uses_at(&expr) {
         return None;
@@ -546,6 +550,8 @@ mod tests {
             "stddev(x)",
             "stdvar by (a) (x)",
             "avg by (__name__) (x)",
+            "sum(__pushdown_0)",
+            r#"sum({__name__="__pushdown_1"})"#,
         ] {
             assert!(plan(query).is_none(), "{query}");
         }
