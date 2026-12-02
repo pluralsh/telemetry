@@ -32,7 +32,7 @@ RUN --mount=type=cache,id=telemetry-cargo-registry-${TARGETARCH},target=/usr/loc
     && mkdir -p /out \
     && cp target/release/pseudofs-server /out/pseudofs-server
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 WORKDIR /app
 COPY config /app/config
 COPY LICENSE THIRD_PARTY_NOTICES.md /app/
