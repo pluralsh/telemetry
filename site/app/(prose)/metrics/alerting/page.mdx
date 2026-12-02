@@ -1,0 +1,213 @@
+import { PageHeader } from "@/components/doc-page";
+import { NextSteps } from "@/components/docs/product-blocks";
+
+export const metadata = { title: "Alerting with Alertmanager" };
+
+<PageHeader
+  title="Alerting"
+  lede="Metrics has no ruler. Run vmalert against its query and remote-write APIs, declare rules as VMRule or PrometheusRule objects, and send alerts to Alertmanager."
+/>
+
+Metrics stores and queries data, but does not evaluate rules or send alerts. It has no `/api/v1/rules`, `/api/v1/alerts` or Alertmanager client. An external ruler fills the gap. This guide uses [vmalert](https://docs.victoriametrics.com/victoriametrics/vmalert/), deployed by the [VictoriaMetrics operator](https://docs.victoriametrics.com/operator/). vmalert needs only the query and remote-write APIs Metrics already serves, and the operator turns `PrometheusRule` objects into `VMRule`s for it. Prometheus itself can't do this job, because it evaluates rules only against its own local TSDB.
+
+```text
+   PrometheusRule ──(operator converts)──► VMRule ──(ruleSelector)──┐
+                                                                    ▼
+   ┌────────────────────┐  /api/v1/query   ┌──────────────────────┐
+   │  VMAlert           │ ───────────────► │ Metrics reader       │
+   │  (one per Metrics  │                  │ /read/ns/{ns}        │
+   │     namespace)     │  /api/v1/write   ├──────────────────────┤
+   │                    │ ───────────────► │ Metrics writer       │
+   └────────┬───────────┘  recording rules,│ /write/ns/{ns}       │
+            │              ALERTS series   └──────────────────────┘
+            │ /api/v2/alerts
+            ▼
+   ┌───────────────────────────────┐   ┌───────────────────────────────┐
+   │ VMAlertmanager or Alertmanager│   │ Grafana (optional, see below) │
+   └───────────────────────────────┘   └───────────────────────────────┘
+```
+
+The examples use the `operator.victoriametrics.com/v1beta1` API as of operator v0.76. See the [VMAlert](https://docs.victoriametrics.com/operator/resources/vmalert/) and [VMRule](https://docs.victoriametrics.com/operator/resources/vmrule/) references for every field.
+
+## Pointing VMAlert at Metrics
+
+Every Metrics route is scoped to a namespace, so each `VMAlert` serves exactly one Metrics namespace. vmalert appends `/api/v1/query` and `/api/v1/write` itself, so give it only the namespace prefix:
+
+| `VMAlert` field | Value | Used for |
+| --- | --- | --- |
+| `spec.datasource.url` | `http://<reader>/read/ns/<ns>` | Rule evaluation |
+| `spec.remoteRead.url` | `http://<reader>/read/ns/<ns>` | Restoring alert state on startup |
+| `spec.remoteWrite.url` | `http://<writer>/write/ns/<ns>` | Recording rule results, `ALERTS`, `ALERTS_FOR_STATE` |
+| `spec.notifiers` | Alertmanager URL or `VMAlertmanager` selector | Sending alerts |
+| `spec.externalLabels` | `namespace: <ns>` | Telling tenants apart in Alertmanager routes |
+| `spec.ruleSelector` | Label selector | Which `VMRule` objects this instance evaluates |
+| `spec.extraArgs["rule.evalDelay"]` | `30s`, vmalert's default | Evaluating slightly in the past; see [data visibility](#data-visibility) |
+
+- `<reader>` and `<writer>` are the HTTP listeners on port 8080: the `<name>-reader` and `<name>-writer` Services in a [split](/metrics/installation/read-write/) or [sharded](/metrics/installation/sharded/) install, or the `<name>` Service in [standalone](/metrics/installation/standalone/) mode.
+- In sharded mode, send remote writes to any writer. It forwards each series to the shard that owns it.
+- If `path_prefix` is configured, put it in front of `/read` and `/write`.
+- `datasource`, `remoteRead` and `remoteWrite` each take their own credentials from Secrets: `basicAuth.username` and `basicAuth.password`, or `bearerTokenSecret` for a JWT. Reads need the `read` permission and remote write needs `write`. A JWT's `namespace` claim must match the namespace in the URL. See [authentication](https://github.com/pluralsh/telemetry/blob/main/documentation/common/authentication.md).
+
+## Example
+
+Metrics is installed as `metrics` in `monitoring` and has a namespace `payments`. Rules for `payments` are any `VMRule` or `PrometheusRule` labelled `telemetry.plural.sh/namespace: payments`.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vmalert-payments-auth
+  namespace: monitoring
+stringData:
+  username: vmalert
+  password: <password with write permission on payments>
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAlert
+metadata:
+  name: payments
+  namespace: monitoring
+spec:
+  replicaCount: 1
+  evaluationInterval: 1m
+  selectAllByDefault: false
+  ruleSelector:
+    matchLabels:
+      telemetry.plural.sh/namespace: payments
+  ruleNamespaceSelector: {} # VMRules from every Kubernetes namespace
+  externalLabels:
+    namespace: payments
+  extraArgs:
+    rule.evalDelay: 30s
+  datasource:
+    url: http://metrics-reader.monitoring.svc:8080/read/ns/payments
+    basicAuth:
+      username: { name: vmalert-payments-auth, key: username }
+      password: { name: vmalert-payments-auth, key: password }
+  remoteRead:
+    url: http://metrics-reader.monitoring.svc:8080/read/ns/payments
+    basicAuth:
+      username: { name: vmalert-payments-auth, key: username }
+      password: { name: vmalert-payments-auth, key: password }
+  remoteWrite:
+    url: http://metrics-writer.monitoring.svc:8080/write/ns/payments
+    basicAuth:
+      username: { name: vmalert-payments-auth, key: username }
+      password: { name: vmalert-payments-auth, key: password }
+  notifiers:
+    - url: http://alertmanager-operated.monitoring.svc:9093
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: payments-http
+  namespace: payments-app
+  labels:
+    telemetry.plural.sh/namespace: payments
+spec:
+  groups:
+    - name: payments-http
+      interval: 1m
+      rules:
+        - record: job:http_requests:rate5m
+          expr: sum by (job) (rate(http_requests_total[5m]))
+        - alert: HighErrorRate
+          expr: |
+            sum by (job) (rate(http_requests_total{code=~"5.."}[5m]))
+              / sum by (job) (rate(http_requests_total[5m])) > 0.05
+          for: 10m
+          labels:
+            severity: page
+          annotations:
+            summary: "{{ $labels.job }} is returning 5xx for {{ $value | humanizePercentage }} of requests"
+```
+
+- The `telemetry.plural.sh/namespace` label is only a convention. Any label works, as long as each `VMAlert` selects the rules for its own Metrics namespace.
+- Leave `selectAllByDefault` false. With several `VMAlert` objects, selecting everything would run every namespace's rules against every other namespace.
+- One credential with `write` permission covers reads and writes here. Use separate Secrets to keep evaluation read-only.
+
+### Alertmanager
+
+Each `spec.notifiers` entry is either a fixed `url`, as above, for an existing Alertmanager such as kube-prometheus-stack's, or a `selector` that discovers `VMAlertmanager` objects run by the same operator and adds every replica:
+
+```yaml
+  notifiers:
+    - selector:
+        namespaceSelector:
+          matchNames: [monitoring]
+        labelSelector:
+          matchLabels:
+            app: alertmanager
+```
+
+To send to several Alertmanager replicas by URL, list each one. Alertmanager deduplicates alerts across replicas.
+
+### Rules from PrometheusRule objects
+
+By default the VictoriaMetrics operator watches `PrometheusRule` objects and creates a `VMRule` with the same name, namespace, labels and groups. Existing rules work once you add the label your `VMAlert` selects on.
+
+- Edit the `PrometheusRule`. The operator overwrites the generated `VMRule`.
+- Deleting a `PrometheusRule` leaves its `VMRule` behind unless the operator runs with `VM_ENABLEDPROMETHEUSCONVERTEROWNERREFERENCES=true`.
+- The converter needs the `PrometheusRule` CRD installed. It also converts `ServiceMonitor`, `PodMonitor` and other prometheus-operator objects, which does nothing unless a `VMAgent` selects them. Turn any of them off with the operator flag `-controller.disableReconcileFor`, for example `-controller.disableReconcileFor=ServiceMonitor`.
+
+## Behavior to know about
+
+### Data visibility
+
+Readers see a sample after the writer's next periodic flush (`write.flush_interval_seconds`, 10 s by default) and their next manifest poll. A rule evaluated at the current time can miss the last few seconds of data and flap.
+
+- vmalert's default `rule.evalDelay` of 30 s evaluates each rule 30 s in the past. Keep it above the flush interval plus a margin, and raise it if you raise `flush_interval_seconds`.
+- A single rule group can override it with `eval_delay` in its `VMRule`.
+- Standalone installs read their own writes, so the delay matters less there, but it does no harm.
+
+### Alert state after a restart
+
+For rules with `for:`, vmalert writes an `ALERTS_FOR_STATE` series on every evaluation. On startup it reads the series back, so a restart doesn't reset the `for:` timer.
+
+vmalert asks for `spec.remoteRead.lookback` of history (one hour by default) through the `lookback_delta` parameter. Metrics ignores that parameter and always looks back 5 minutes. State is restored only if vmalert was down for less than about 5 minutes minus `rule.evalDelay`. After a longer outage, pending and firing alerts restart their `for:` timer from the first evaluation.
+
+### Recording rules
+
+Recording rule results are ordinary samples in the same Metrics namespace, so other rules and dashboards can query them like any other series. `ALERTS` and `ALERTS_FOR_STATE` land there too.
+
+vmalert first tries zstd-compressed VictoriaMetrics remote write. Metrics answers `415`, and vmalert resends the batch as snappy Prometheus remote write and keeps using that. Expect one "Downgrading protocol" log line per start. No data is lost.
+
+### High availability
+
+`replicaCount: 2` is safe for notifications, because Alertmanager deduplicates identical alerts. Both replicas also write recording rule results at slightly different timestamps, which doubles the samples in recorded series. If that matters, keep `replicaCount: 1`. The operator restarts a failed pod, and alert state survives as described above.
+
+### Query support
+
+Rules run on the same PromQL engine as `/api/v1/query`, with the same [gaps](https://github.com/pluralsh/telemetry/blob/main/documentation/metrics/prometheus-compatibility.md). The one most likely to appear in a rule is an instant query whose whole expression is a range vector, such as `foo[5m]`. Metrics rejects it. Wrap it in a function, for example `last_over_time(foo[5m])`.
+
+## Grafana
+
+Grafana can query Metrics as a Prometheus data source and send its own Grafana-managed alerts to Alertmanager without any of the setup above. That is the simplest option if Grafana should own the rules.
+
+To show vmalert's rules and alerts in Grafana's alerting UI, put a reverse proxy in front of the reader:
+
+- Grafana reads data source-managed rules from `GET /api/v1/rules` and `/api/v1/alerts` on the data source URL. Metrics doesn't serve these, but vmalert does, in the Prometheus format, on the `vmalert-<name>` Service at port 8080.
+- The proxy sends those two paths to the namespace's vmalert and everything else to Metrics.
+
+```nginx
+# Grafana data source URL: http://metrics-grafana-proxy/read/ns/payments
+server {
+  listen 80;
+
+  location = /read/ns/payments/api/v1/rules {
+    proxy_pass http://vmalert-payments.monitoring.svc:8080/api/v1/rules;
+  }
+  location = /read/ns/payments/api/v1/alerts {
+    proxy_pass http://vmalert-payments.monitoring.svc:8080/api/v1/alerts;
+  }
+  location / {
+    proxy_pass http://metrics-reader.monitoring.svc:8080;
+  }
+}
+```
+
+- Add one pair of `location` blocks per namespace.
+- vmalert's HTTP API has no authentication of its own, so restrict who can reach both the proxy and vmalert.
+- Enable **Manage alerts via Alerting UI** on the data source. Rules appear read-only. Edit them through `VMRule` or `PrometheusRule` objects, because neither vmalert nor Metrics implements the Mimir ruler API Grafana uses to write rules.
+
+<NextSteps product="metrics" links={["installation", "api"]} />

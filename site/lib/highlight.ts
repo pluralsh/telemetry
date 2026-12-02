@@ -1,7 +1,7 @@
 import "server-only";
 import { createHighlighter, type BundledLanguage, type Highlighter } from "shiki";
 
-const LANGS = ["yaml", "bash", "json", "ini", "ruby", "text", "toml", "rust", "go", "python"] as const;
+const LANGS = ["yaml", "bash", "json", "ini", "ruby", "text", "toml", "rust", "go", "python", "nginx"] as const;
 const ALIASES: Record<string, string> = { sh: "bash", shell: "bash", console: "bash", yml: "yaml", txt: "text", "": "text", ndjson: "json" };
 const THEMES = { light: "one-light", dark: "one-dark-pro" } as const;
 
