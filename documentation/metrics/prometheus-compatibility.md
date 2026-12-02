@@ -35,7 +35,9 @@ Not supported:
 - `/federate` returns text format only, without `# HELP` / `# TYPE` lines.
 - `/api/v1/query_exemplars`, `/api/v1/format_query`, `/api/v1/parse_query`,
   `/api/v1/status/*`, `/api/v1/targets`, `/api/v1/rules`, `/api/v1/alerts`,
-  and the admin APIs. Metrics has no scraper, rule evaluator, or alerting.
+  and the admin APIs. Metrics has no scraper, rule evaluator, or alerting;
+  see [Alerting with Alertmanager](alertmanager.md) for running an external
+  ruler against it.
 
 ## Selectors and subqueries
 

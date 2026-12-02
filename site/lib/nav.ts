@@ -157,6 +157,7 @@ export function productNav(id: ProductId): NavGroup[] {
         { title: "Architecture", href: `/${id}/` },
         installationItems(id),
         { title: "Scaling", href: `/${id}/scaling/` },
+        ...(id === "metrics" ? [{ title: "Alerting", href: "/metrics/alerting/" }] : []),
       ],
     },
     {
