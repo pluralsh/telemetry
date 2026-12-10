@@ -537,6 +537,44 @@ async fn listing_beyond_the_candidate_budget_fails_with_read_backpressure() {
     db.close().await.unwrap();
 }
 
+/// A listing reserves the candidate budget for a slice before it reads it,
+/// so one with no room is turned away before reading any page metadata.
+#[tokio::test]
+async fn a_listing_without_room_is_refused_before_it_reads() {
+    let segment = Duration::from_secs(10);
+    let mut db = TraceDb::open(config(segment, no_read_cache()))
+        .await
+        .unwrap();
+    let batch = (1..=20u8)
+        .map(|trace| part(trace, 0, u64::from(trace) * SECOND / 4, "v", 1))
+        .collect::<Vec<_>>();
+    db.write(&namespace(), vec![TraceBatch::new(batch)])
+        .await
+        .unwrap();
+    let reads = count_reads(&mut db, segment_for(0, 10 * SECOND));
+    // Room for less than one segment's reservation.
+    db.candidate_budget = query::CandidateBudget::new(0);
+    let error = db
+        .query_traceql(&namespace(), 0, 9 * SECOND, "{}", QueryOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::ReadBackpressure), "{error:?}");
+    assert_eq!(
+        take_reads(&reads)[METADATA],
+        0,
+        "metadata read before refusal"
+    );
+    // With room, it reads.
+    db.candidate_budget = query::CandidateBudget::new(query::CANDIDATE_BUDGET_BYTES);
+    let found = db
+        .query_traceql(&namespace(), 0, 9 * SECOND, "{}", QueryOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 20);
+    assert!(take_reads(&reads)[METADATA] > 0);
+    db.close().await.unwrap();
+}
+
 /// A listing made to scan everything before settling anything, as while a
 /// rollup is pending, still reads and charges the range a slice at a time
 /// rather than all at once, and lists what the whole listing does.

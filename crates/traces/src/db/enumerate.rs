@@ -54,6 +54,12 @@ impl CandidateBudget {
             permits: Arc::new(Semaphore::new(bytes.div_ceil(CANDIDATE_BUDGET_UNIT))),
         }
     }
+
+    /// Bytes of the budget no listing holds.
+    #[cfg(test)]
+    fn available_bytes(&self) -> usize {
+        self.permits.available_permits() * CANDIDATE_BUDGET_UNIT
+    }
 }
 
 /// What one listing holds of a shard's [`CandidateBudget`], returned when
@@ -73,11 +79,33 @@ impl CandidateCharge {
         }
     }
 
-    /// Reserves `bytes` more, waiting a while for other listings to free
-    /// budget before giving way with backpressure.
+    /// Charges `bytes` more of candidates held, reserving what the
+    /// reservation made for them does not already cover.
     async fn add(&mut self, bytes: usize) -> Result<()> {
         self.bytes = self.bytes.saturating_add(bytes);
+        self.cover(self.bytes).await
+    }
+
+    /// Reserves room for `bytes` more before they are read, so a listing
+    /// that would not fit is turned away before it reads them.
+    async fn reserve(&mut self, bytes: usize) -> Result<()> {
+        self.cover(self.bytes.saturating_add(bytes)).await
+    }
+
+    /// Gives back what was reserved beyond the bytes charged.
+    fn settle(&mut self) {
         let needed = self.bytes.div_ceil(CANDIDATE_BUDGET_UNIT);
+        if let Some(held) = &mut self.held
+            && held.num_permits() > needed
+        {
+            drop(held.split(held.num_permits() - needed));
+        }
+    }
+
+    /// Holds permits for `bytes`, waiting a while for other listings to
+    /// free budget before giving way with backpressure.
+    async fn cover(&mut self, bytes: usize) -> Result<()> {
+        let needed = bytes.div_ceil(CANDIDATE_BUDGET_UNIT);
         let held = self.held.as_ref().map_or(0, |held| held.num_permits());
         let Some(more) = needed
             .checked_sub(held)
@@ -191,6 +219,9 @@ pub(in crate::db) struct Enumeration<'a> {
     full: bool,
     /// Segments the next scan takes.
     slice: usize,
+    /// Candidate bytes a segment is expected to hold, reserved for each one
+    /// before it is read: the most per segment a scan has found yet.
+    segment_bytes: usize,
     /// The least start of a segment not yet scanned; `None` once all are.
     bound: Option<u64>,
     /// Unresolved candidates by the earliest start seen of them.
@@ -271,6 +302,7 @@ impl<'a> Enumeration<'a> {
         let segments = scans.iter().map(|scan| scan.segments.len()).sum();
         let mut enumeration = Self {
             slice: SEGMENT_SCAN_CONCURRENCY * scans.len().max(1),
+            segment_bytes: SEGMENT_BYTES_GUESS,
             shards: scans,
             permits,
             namespace,
@@ -379,6 +411,16 @@ impl<'a> Enumeration<'a> {
                 *upto = scan.segments.len();
             }
         }
+        // Room for what the slice is expected to hold is reserved before
+        // it is read, so a listing that would not fit is turned away first.
+        for (scan, &upto) in self.shards.iter_mut().zip(&upto) {
+            let segments = upto - scan.next;
+            if segments > 0 {
+                scan.charge
+                    .reserve(segments.saturating_mul(self.segment_bytes))
+                    .await?;
+            }
+        }
         let (namespace, range, clauses, now, permits) = (
             self.namespace,
             self.range,
@@ -412,9 +454,13 @@ impl<'a> Enumeration<'a> {
             self.stats.scanned += upto - self.shards[shard].next;
             self.shards[shard].next = upto;
             bytes += self.insert(shard, found).await?;
+            self.shards[shard].charge.settle();
         }
         self.bound = self.next_bound();
-        self.slice = next_slice(self.slice, self.shards.len(), segments, bytes);
+        if segments > 0 {
+            self.segment_bytes = self.segment_bytes.max(bytes.div_ceil(segments));
+        }
+        self.slice = next_slice(self.slice, self.shards.len(), self.segment_bytes);
         Ok(())
     }
 
@@ -627,22 +673,21 @@ impl<'a> Enumeration<'a> {
     }
 }
 
-/// Candidate bytes one slice's scan may read before they are charged: a
-/// slice is read whole, then charged, so this bounds how far a listing can
-/// run past its budget.
+/// Candidate bytes one slice is expected to hold, all reserved before it is
+/// read; only a slice holding more than expected is charged the rest after.
 const SLICE_BYTES: usize = CANDIDATE_BUDGET_BYTES / 8;
 
-/// The segments the next scan takes, after one that took `segments` and
-/// charged `bytes`: twice as many, up to 64 per shard, and no more than
-/// the segments seen so far suggest fit [`SLICE_BYTES`], at least one.
-fn next_slice(slice: usize, shards: usize, segments: usize, bytes: usize) -> usize {
+/// Candidate bytes reserved per segment before any is read: a few hundred
+/// candidates.
+const SEGMENT_BYTES_GUESS: usize = 64 << 10;
+
+/// The segments the next scan takes: twice as many as `slice`, up to 64 per
+/// shard, and no more than fit [`SLICE_BYTES`] at `segment_bytes` each, at
+/// least one.
+fn next_slice(slice: usize, shards: usize, segment_bytes: usize) -> usize {
     let widest = SEGMENT_SCAN_CONCURRENCY * 8 * shards.max(1);
     let doubled = slice.saturating_mul(2).min(widest);
-    if segments == 0 || bytes == 0 {
-        return doubled;
-    }
-    let per_segment = bytes.div_ceil(segments);
-    doubled.min((SLICE_BYTES / per_segment).max(1))
+    doubled.min((SLICE_BYTES / segment_bytes.max(1)).max(1))
 }
 
 impl Drop for Enumeration<'_> {
@@ -669,14 +714,38 @@ mod slice_tests {
     #[test]
     fn slices_double_up_to_the_widest_and_shrink_to_fit_their_bytes() {
         let widest = SEGMENT_SCAN_CONCURRENCY * 8 * 2;
-        // Nothing charged yet: double, up to 64 segments a shard.
-        assert_eq!(next_slice(16, 2, 0, 0), 32);
-        assert_eq!(next_slice(widest, 2, widest, 0), widest);
-        // Cheap segments keep doubling.
-        assert_eq!(next_slice(16, 2, 16, 16 << 10), 32);
+        // Cheap segments double, up to 64 segments a shard.
+        assert_eq!(next_slice(16, 2, 1 << 10), 32);
+        assert_eq!(next_slice(widest, 2, 1 << 10), widest);
         // Costly ones take as many as fit a slice's bytes.
-        assert_eq!(next_slice(16, 2, 16, 16 * (SLICE_BYTES / 4)), 4);
+        assert_eq!(next_slice(16, 2, SLICE_BYTES / 4), 4);
         // One too costly alone is still scanned, one at a time.
-        assert_eq!(next_slice(16, 2, 1, SLICE_BYTES * 3), 1);
+        assert_eq!(next_slice(16, 2, SLICE_BYTES * 3), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_is_settled_to_what_was_charged() {
+        let unit = CANDIDATE_BUDGET_UNIT;
+        let budget = CandidateBudget::new(64 * unit);
+        let mut charge = CandidateCharge::new(&budget);
+        // Reserved before reading.
+        charge.reserve(16 * unit).await.unwrap();
+        assert_eq!(budget.available_bytes(), 48 * unit);
+        // Fewer bytes found than reserved: the rest is given back.
+        charge.add(unit + 1).await.unwrap();
+        charge.settle();
+        assert_eq!(budget.available_bytes(), 62 * unit);
+        // More found than reserved is charged on top, up to the budget.
+        charge.reserve(4 * unit).await.unwrap();
+        charge.add(10 * unit).await.unwrap();
+        charge.settle();
+        assert_eq!(budget.available_bytes(), 52 * unit);
+        // A reservation past the budget is refused.
+        assert!(matches!(
+            charge.reserve(64 * unit).await,
+            Err(Error::ReadBackpressure)
+        ));
+        drop(charge);
+        assert_eq!(budget.available_bytes(), 64 * unit);
     }
 }
