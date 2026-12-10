@@ -8,9 +8,15 @@ use bytes::{BufMut, BytesMut};
 
 use super::*;
 
+#[path = "enumerate.rs"]
+mod enumerate;
 #[cfg(test)]
 #[path = "profile.rs"]
 mod profile;
+
+#[cfg(test)]
+pub(super) use enumerate::EnumerationStats;
+pub(super) use enumerate::{CANDIDATE_BUDGET_BYTES, CandidateBudget, Enumeration};
 
 impl TraceDb {
     /// Returns all live continuations merged into one logical trace. Exact
@@ -203,6 +209,10 @@ impl TraceDb {
     /// candidate; otherwise candidates union within a clause and come from
     /// the clause with the fewest postings, so metadata reads follow the most
     /// selective clause rather than the data in range.
+    ///
+    /// Every segment in range is read whole, without the page-time index;
+    /// TraceQL search lists candidates incrementally through
+    /// [`Enumeration`] instead, which yields the same ones.
     async fn candidate_ids(
         &self,
         namespace: &Namespace,
@@ -218,29 +228,14 @@ impl TraceDb {
             .collect::<Vec<_>>();
         if clauses.is_empty() {
             let per_segment = stream::iter(segments)
-                .map(|segment| async move {
-                    let mut found = Vec::new();
-                    let mut metadata = self
-                        .storage
-                        .scan_prefix_iter(
-                            metadata_prefix(namespace, segment),
-                            BytesRange::unbounded(),
-                            None,
-                        )
-                        .await?;
-                    while let Some(record) = metadata.next().await? {
-                        let page = (segment, decode_metadata_sequence(&record.key)?);
-                        let page_metadata = decode_metadata(&record.value)?;
-                        let every = 0..page_metadata.traces.len();
-                        found.extend(page_candidates(
-                            page,
-                            &page_metadata,
-                            every,
-                            (start_ns, end_ns),
-                            now,
-                        )?);
-                    }
-                    Ok::<_, Error>(found)
+                .map(|segment| {
+                    self.segment_metadata_candidates(
+                        namespace,
+                        segment,
+                        (start_ns, end_ns),
+                        now,
+                        None,
+                    )
                 })
                 .buffered(SEGMENT_SCAN_CONCURRENCY)
                 .try_collect::<Vec<_>>()
@@ -253,19 +248,11 @@ impl TraceDb {
         }
 
         let segments = &self.written_segments(namespace, segments).await?;
-        let mut postings = futures::future::try_join_all(clauses.iter().map(|clause| async move {
-            let alternatives = futures::future::try_join_all(
-                clause
-                    .iter()
-                    .map(|predicate| self.predicate_postings(namespace, segments, predicate)),
-            )
-            .await?;
-            let mut union = ClausePostings::new();
-            for (page, indices) in alternatives.into_iter().flatten() {
-                union.entry(page).or_default().extend(indices);
-            }
-            Ok::<_, Error>(union)
-        }))
+        let mut postings = futures::future::try_join_all(
+            clauses
+                .iter()
+                .map(|clause| self.clause_postings(namespace, segments, clause, None)),
+        )
         .await?;
         let driving = (0..postings.len())
             .min_by_key(|&clause| postings[clause].values().map(BTreeSet::len).sum::<usize>())
@@ -275,20 +262,248 @@ impl TraceDb {
             .await
     }
 
+    /// The traces of `segment`'s pages that overlap the range, from a scan
+    /// of its page metadata, skipping long runs of pages `filter` rules out.
+    async fn segment_metadata_candidates(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        range: (u64, u64),
+        now: u64,
+        filter: Option<&PageFilter>,
+    ) -> Result<Vec<Seen>> {
+        let mut found = Vec::new();
+        let scans = filter.map_or_else(
+            || {
+                vec![std::ops::Range {
+                    start: 0,
+                    end: u64::MAX,
+                }]
+            },
+            PageFilter::scanned,
+        );
+        for scanned in scans {
+            let mut metadata = self
+                .storage
+                .scan_prefix_iter(
+                    metadata_prefix(namespace, segment),
+                    sequence_range(&scanned),
+                    None,
+                )
+                .await?;
+            while let Some(record) = metadata.next().await? {
+                let sequence = decode_metadata_sequence(&record.key)?;
+                // A page the index rules out has no trace in range, so it
+                // is not decoded.
+                if filter.is_some_and(|filter| !filter.admits(sequence)) {
+                    continue;
+                }
+                let page_metadata = decode_metadata(&record.value)?;
+                let every = 0..page_metadata.traces.len();
+                found.extend(page_candidates(
+                    (segment, sequence),
+                    &page_metadata,
+                    every,
+                    range,
+                    now,
+                )?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// One clause's postings over `segments`: its alternatives' trace
+    /// indices unioned by page.
+    async fn clause_postings(
+        &self,
+        namespace: &Namespace,
+        segments: &[(SegmentId, u64)],
+        clause: &[IndexPredicate],
+        filters: Option<&HashMap<SegmentId, PageFilter>>,
+    ) -> Result<ClausePostings> {
+        let alternatives = futures::future::try_join_all(
+            clause
+                .iter()
+                .map(|predicate| self.predicate_postings(namespace, segments, predicate, filters)),
+        )
+        .await?;
+        let mut union = ClausePostings::new();
+        for (page, indices) in alternatives.into_iter().flatten() {
+            union.entry(page).or_default().extend(indices);
+        }
+        Ok(union)
+    }
+
+    /// The clause [`Self::candidate_ids`] drives candidates from over
+    /// `segments`, the one with the fewest postings, counted a few segments
+    /// at a time so they are never all held at once.
+    async fn driving_clause(
+        &self,
+        namespace: &Namespace,
+        segments: &[(SegmentId, u64)],
+        clauses: &[PushdownClause],
+    ) -> Result<usize> {
+        if clauses.len() < 2 {
+            return Ok(0);
+        }
+        let mut totals = vec![0_usize; clauses.len()];
+        for chunk in segments.chunks(SEGMENT_SCAN_CONCURRENCY) {
+            let counts = futures::future::try_join_all(clauses.iter().map(|clause| async move {
+                let postings = self.clause_postings(namespace, chunk, clause, None).await?;
+                Ok::<_, Error>(postings.values().map(BTreeSet::len).sum::<usize>())
+            }))
+            .await?;
+            for (total, count) in totals.iter_mut().zip(counts) {
+                *total += count;
+            }
+        }
+        Ok((0..totals.len())
+            .min_by_key(|&clause| totals[clause])
+            .unwrap_or(0))
+    }
+
+    /// The candidates of `segments`, each with whether every clause posts
+    /// it where it was seen: [`Self::candidate_ids`] over just these
+    /// segments, driven by clause `driving`, or without one by the clause
+    /// with the fewest postings among them (so `segments` must then be every
+    /// segment in range), with pages the page-time index rules out skipped.
+    async fn scan_segments(
+        &self,
+        namespace: &Namespace,
+        segments: &[(SegmentId, u64)],
+        range: (u64, u64),
+        (clauses, driving): (&[PushdownClause], Option<usize>),
+        now: u64,
+    ) -> Result<Vec<(Seen, bool)>> {
+        let filters = stream::iter(segments.iter().copied())
+            .map(|(segment, _)| async move {
+                Ok::<_, Error>(
+                    self.page_filter(namespace, segment, range)
+                        .await?
+                        .map(|filter| (segment, filter)),
+                )
+            })
+            .buffered(SEGMENT_SCAN_CONCURRENCY)
+            .try_filter_map(|filter| std::future::ready(Ok(filter)))
+            .try_collect::<HashMap<_, _>>()
+            .await?;
+        let filters = &filters;
+        if clauses.is_empty() {
+            let per_segment = stream::iter(segments.iter().copied())
+                .map(|(segment, _)| async move {
+                    let seen = self
+                        .segment_metadata_candidates(
+                            namespace,
+                            segment,
+                            range,
+                            now,
+                            filters.get(&segment),
+                        )
+                        .await?;
+                    Ok::<_, Error>(seen.into_iter().map(|seen| (seen, true)))
+                })
+                .buffered(SEGMENT_SCAN_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await?;
+            return Ok(per_segment.into_iter().flatten().collect());
+        }
+        // Postings outside the pages the index admits are skipped as they
+        // are read, unless every posting is counted to choose the driving
+        // clause; their pages have no trace in range either way.
+        let restrict = (clauses.len() == 1).then_some(filters);
+        let mut postings = futures::future::try_join_all(
+            clauses
+                .iter()
+                .map(|clause| self.clause_postings(namespace, segments, clause, restrict)),
+        )
+        .await?;
+        let driving = driving.unwrap_or_else(|| {
+            (0..postings.len())
+                .min_by_key(|&clause| postings[clause].values().map(BTreeSet::len).sum::<usize>())
+                .unwrap_or(0)
+        });
+        let mut driving = postings.swap_remove(driving);
+        driving.retain(|(segment, sequence), _| {
+            filters
+                .get(segment)
+                .is_none_or(|filter| filter.admits(*sequence))
+        });
+        self.resolve_seen(namespace, driving, &postings, range, now)
+            .await
+    }
+
+    /// Which pages of `segment` its page-time index proves hold no trace
+    /// overlapping the range; `None` when the range covers the segment's
+    /// span, where it would rule out few, or no index record rules any out.
+    /// Pages written without an index record, as by earlier releases, and
+    /// records that do not decode are never ruled out.
+    pub(super) async fn page_filter(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        (start_ns, end_ns): (u64, u64),
+    ) -> Result<Option<PageFilter>> {
+        let Some(segment_end) = segment.end_ns() else {
+            return Ok(None);
+        };
+        let span_start = u64::try_from(segment.start_ns).unwrap_or(0);
+        let span_last = u64::try_from(segment_end.saturating_sub(1)).unwrap_or(0);
+        if start_ns <= span_start && end_ns >= span_last {
+            return Ok(None);
+        }
+        let mut records = self
+            .storage
+            .scan_prefix_iter(
+                page_times_prefix(namespace, segment),
+                BytesRange::unbounded(),
+                None,
+            )
+            .await?;
+        let mut skip = Vec::<std::ops::Range<u64>>::new();
+        while let Some(record) = records.next().await? {
+            let (Ok(first), Some(pages)) = (
+                decode_page_times_sequence(&record.key),
+                decode_page_times(&record.value),
+            ) else {
+                continue;
+            };
+            for (offset, (min, max)) in (0_u64..).zip(pages) {
+                if max >= start_ns && min <= end_ns {
+                    continue;
+                }
+                let Some(sequence) = first.checked_add(offset) else {
+                    break;
+                };
+                match skip.last_mut() {
+                    Some(last) if last.end == sequence => last.end = sequence + 1,
+                    _ => skip.push(sequence..sequence.saturating_add(1)),
+                }
+            }
+        }
+        if skip.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PageFilter::new(skip)))
+    }
+
     /// One predicate's postings by page, over segments paired with their
     /// next page sequence. Exact predicates read one value's postings;
     /// others scan the values of the field in the predicate's value ranges,
     /// or every value without any, and keep those the predicate admits.
+    /// Pages a segment's filter rules out are dropped, and not read where
+    /// keys end in the page sequence.
     async fn predicate_postings(
         &self,
         namespace: &Namespace,
         segments: &[(SegmentId, u64)],
         predicate: &IndexPredicate,
+        filters: Option<&HashMap<SegmentId, PageFilter>>,
     ) -> Result<Vec<(PageRef, Vec<u32>)>> {
         let ranges = predicate.value_ranges();
         let ranges = &ranges;
         let per_segment = stream::iter(segments.iter().copied())
             .map(|(segment, through)| async move {
+                let filter = filters.and_then(|filters| filters.get(&segment));
                 let field = || {
                     field_scan_prefix(namespace, segment, predicate.field, &predicate.name).freeze()
                 };
@@ -322,7 +537,7 @@ impl TraceDb {
                 let scanned = futures::future::try_join_all(
                     scans
                         .into_iter()
-                        .map(|scan| self.segment_postings(scan, through)),
+                        .map(|scan| self.segment_postings(scan, through, filter)),
                 )
                 .await?;
                 let mut pages = BTreeMap::<u64, Vec<u32>>::new();
@@ -331,6 +546,7 @@ impl TraceDb {
                         .value
                         .as_ref()
                         .is_some_and(|value| !predicate.admits(value))
+                        || filter.is_some_and(|filter| !filter.admits(entry.sequence))
                     {
                         continue;
                     }
@@ -356,11 +572,13 @@ impl TraceDb {
     /// segment's next page sequence as read by this query. Cached postings
     /// older than it are extended by scanning only newer pages when the
     /// prefix fixes a value, whose keys then end in the page sequence, and
-    /// rescanned otherwise.
+    /// rescanned otherwise. With a `filter`, such a prefix not cached whole
+    /// is read only over the pages the filter admits, and not cached.
     async fn segment_postings(
         &self,
         scan: PostingScan,
         through: u64,
+        filter: Option<&PageFilter>,
     ) -> Result<Arc<SegmentPostings>> {
         let key = scan.cache_key();
         let cached = self.read_cache.postings(&key).await;
@@ -368,6 +586,29 @@ impl TraceDb {
             && cached.through >= through
         {
             return Ok(Arc::clone(cached));
+        }
+        if let Some(filter) = filter
+            && scan.exact
+        {
+            let mut entries = Vec::new();
+            for scanned in filter.scanned() {
+                let mut records = self
+                    .storage
+                    .scan_prefix_iter(scan.prefix.clone(), sequence_range(&scanned), None)
+                    .await?;
+                while let Some(record) = records.next().await? {
+                    let sequence = decode_posting_sequence(&record.key)?;
+                    if sequence >= through {
+                        continue;
+                    }
+                    entries.push(PostingEntry {
+                        value: None,
+                        sequence,
+                        indices: decode_indices(&record.value)?.into_boxed_slice(),
+                    });
+                }
+            }
+            return Ok(Arc::new(SegmentPostings { through, entries }));
         }
         let (from, mut entries) = match cached {
             Some(cached) if scan.exact => (cached.through, Arc::unwrap_or_clone(cached).entries),
@@ -425,29 +666,19 @@ impl TraceDb {
         namespace: &Namespace,
         driving: ClausePostings,
         others: &[ClausePostings],
-        (start_ns, end_ns): (u64, u64),
+        range: (u64, u64),
         now: u64,
     ) -> Result<Candidates> {
-        let mut runs = stream::iter(metadata_runs(driving))
-            .map(|run| self.run_metadata(namespace, run))
-            .buffered(READ_CONCURRENCY);
         let mut candidates = Candidates::default();
         let mut confirmed = HashSet::new();
-        while let Some(run) = runs.try_next().await? {
-            for (page, metadata, indices) in run {
-                let indices = indices.into_iter().map(|index| index as usize);
-                for seen in page_candidates(page, &metadata, indices, (start_ns, end_ns), now)? {
-                    let index = seen.locator.trace_index;
-                    if others.iter().all(|clause| {
-                        clause
-                            .get(&page)
-                            .is_some_and(|posted| posted.contains(&index))
-                    }) {
-                        confirmed.insert(seen.trace.trace_id);
-                    }
-                    candidates.insert(seen);
-                }
+        for (seen, all) in self
+            .resolve_seen(namespace, driving, others, range, now)
+            .await?
+        {
+            if all {
+                confirmed.insert(seen.trace.trace_id);
             }
+            candidates.insert(seen);
         }
         candidates.unconfirmed = candidates
             .seen
@@ -456,6 +687,37 @@ impl TraceDb {
             .copied()
             .collect();
         Ok(candidates)
+    }
+
+    /// Each trace the driving clause posts that overlaps the range, with
+    /// whether every other clause posts it on the same page.
+    async fn resolve_seen(
+        &self,
+        namespace: &Namespace,
+        driving: ClausePostings,
+        others: &[ClausePostings],
+        (start_ns, end_ns): (u64, u64),
+        now: u64,
+    ) -> Result<Vec<(Seen, bool)>> {
+        let mut runs = stream::iter(metadata_runs(driving))
+            .map(|run| self.run_metadata(namespace, run))
+            .buffered(READ_CONCURRENCY);
+        let mut found = Vec::new();
+        while let Some(run) = runs.try_next().await? {
+            for (page, metadata, indices) in run {
+                let indices = indices.into_iter().map(|index| index as usize);
+                for seen in page_candidates(page, &metadata, indices, (start_ns, end_ns), now)? {
+                    let index = seen.locator.trace_index;
+                    let all = others.iter().all(|clause| {
+                        clause
+                            .get(&page)
+                            .is_some_and(|posted| posted.contains(&index))
+                    });
+                    found.push((seen, all));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Metadata of a run's pages, in order, from the read cache where held.
@@ -1303,6 +1565,69 @@ impl PostingScan {
     }
 }
 
+/// Pages of one segment that its page-time index proves hold no trace in a
+/// query's range, as sorted, disjoint and non-adjacent sequence ranges.
+#[derive(Clone, Debug)]
+pub(super) struct PageFilter {
+    skip: Vec<std::ops::Range<u64>>,
+}
+
+impl PageFilter {
+    fn new(mut skip: Vec<std::ops::Range<u64>>) -> Self {
+        skip.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(skip.len());
+        for range in skip {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        Self { skip: merged }
+    }
+
+    fn admits(&self, sequence: u64) -> bool {
+        let index = self.skip.partition_point(|range| range.end <= sequence);
+        self.skip
+            .get(index)
+            .is_none_or(|range| sequence < range.start)
+    }
+
+    /// The page sequence ranges worth reading: all but the runs of skipped
+    /// pages longer than [`METADATA_SCAN_MAX_GAP`], which are cheaper to
+    /// step over with a new scan than to read.
+    fn scanned(&self) -> Vec<std::ops::Range<u64>> {
+        let mut scanned = Vec::new();
+        let mut from = 0;
+        for range in &self.skip {
+            if range.end - range.start <= METADATA_SCAN_MAX_GAP {
+                continue;
+            }
+            if range.start > from {
+                scanned.push(from..range.start);
+            }
+            from = range.end;
+        }
+        if from < u64::MAX {
+            scanned.push(from..u64::MAX);
+        }
+        scanned
+    }
+}
+
+/// The keys within `range` of a prefix whose keys continue with a page
+/// sequence; an end of `u64::MAX` is unbounded.
+fn sequence_range(range: &std::ops::Range<u64>) -> BytesRange {
+    let bound = |sequence: u64| Bytes::copy_from_slice(&sequence.to_be_bytes());
+    BytesRange::new(
+        std::ops::Bound::Included(bound(range.start)),
+        if range.end == u64::MAX {
+            std::ops::Bound::Unbounded
+        } else {
+            std::ops::Bound::Excluded(bound(range.end))
+        },
+    )
+}
+
 /// One continuation of a candidate, as page metadata describes it.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
@@ -1510,7 +1835,7 @@ pub(crate) struct ScannedTrace {
 
 /// A search candidate before any payload is fetched; its pages are located
 /// at load time.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Located {
     pub(super) trace_id: TraceId,
     /// The earliest start among the pages the index saw, never before the
@@ -1568,11 +1893,11 @@ pub(crate) fn merge_traces(traces: Vec<Trace>) -> Result<Vec<Trace>> {
 }
 
 /// A trace's candidate continuations on each shard, ordered by the earliest.
-#[derive(Clone)]
-struct CandidateGroup {
-    start_ns: u64,
-    trace_id: TraceId,
-    parts: Vec<(usize, Located)>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CandidateGroup {
+    pub(super) start_ns: u64,
+    pub(super) trace_id: TraceId,
+    pub(super) parts: Vec<(usize, Located)>,
 }
 
 /// What a TraceQL search returns per matching trace.
@@ -1693,11 +2018,11 @@ pub(crate) async fn execute_traceql<T: Hit>(
     options: QueryOptions,
 ) -> Result<Vec<T>> {
     let prepared = PreparedTraceQl::new(source, &options)?;
-    let ordered = prepared
-        .candidates(shards, permits, namespace, range)
+    let mut groups = prepared
+        .enumerate(shards, permits, namespace, range)
         .await?;
     prepared
-        .evaluate(shards, permits, namespace, ordered, &options)
+        .evaluate(shards, permits, namespace, &mut groups, &options)
         .await
 }
 
@@ -1718,10 +2043,11 @@ pub(crate) async fn traceql_candidate_ids(
         .max_candidate_traces
         .saturating_add(search_batch_max());
     Ok(prepared
-        .candidates(shards, permits, namespace, range)
+        .enumerate(shards, permits, namespace, range)
+        .await?
+        .take(cap)
         .await?
         .into_iter()
-        .take(cap)
         .map(|group| group.trace_id)
         .collect())
 }
@@ -1729,9 +2055,10 @@ pub(crate) async fn traceql_candidate_ids(
 /// [`execute_traceql`] over only the candidates in `trace_ids`, a run of
 /// ids [`traceql_candidate_ids`] listed, possibly on another replica.
 /// Candidates are listed again here, so each is evaluated exactly as an
-/// unsplit read would, existential matching included. A listed id this
-/// replica does not see yet fails as unavailable, so the run is retried on
-/// a replica that does rather than silently dropping the trace.
+/// unsplit read would, existential matching included; listing stops once
+/// every one is found. A listed id this replica does not see yet fails as
+/// unavailable, so the run is retried on a replica that does rather than
+/// silently dropping the trace.
 pub(crate) async fn execute_traceql_ids<T: Hit>(
     shards: &[&TraceDb],
     permits: Option<&tokio::sync::Semaphore>,
@@ -1743,12 +2070,22 @@ pub(crate) async fn execute_traceql_ids<T: Hit>(
 ) -> Result<Vec<T>> {
     let prepared = PreparedTraceQl::new(source, &options)?;
     let wanted = trace_ids.iter().copied().collect::<HashSet<_>>();
-    let ordered = prepared
-        .candidates(shards, permits, namespace, range)
-        .await?
-        .into_iter()
-        .filter(|group| wanted.contains(&group.trace_id))
-        .collect::<Vec<_>>();
+    let mut groups = prepared
+        .enumerate(shards, permits, namespace, range)
+        .await?;
+    let mut ordered = Vec::new();
+    while ordered.len() < wanted.len() {
+        let batch = groups.take(search_batch_max()).await?;
+        if batch.is_empty() {
+            break;
+        }
+        ordered.extend(
+            batch
+                .into_iter()
+                .filter(|group| wanted.contains(&group.trace_id)),
+        );
+    }
+    drop(groups);
     if ordered.len() != wanted.len() {
         return Err(Error::Unavailable(format!(
             "{} of {} candidate traces are not visible on this replica yet",
@@ -1757,8 +2094,30 @@ pub(crate) async fn execute_traceql_ids<T: Hit>(
         )));
     }
     prepared
-        .evaluate(shards, permits, namespace, ordered, &options)
+        .evaluate(
+            shards,
+            permits,
+            namespace,
+            &mut Groups::Listed(ordered.into_iter()),
+            &options,
+        )
         .await
+}
+
+/// Candidate groups a search evaluates, in result order.
+enum Groups<'a> {
+    Listed(std::vec::IntoIter<CandidateGroup>),
+    Enumerated(Box<Enumeration<'a>>),
+}
+
+impl Groups<'_> {
+    /// The next `wanted` groups; fewer only once all are taken.
+    async fn take(&mut self, wanted: usize) -> Result<Vec<CandidateGroup>> {
+        match self {
+            Self::Listed(groups) => Ok(groups.by_ref().take(wanted).collect()),
+            Self::Enumerated(enumeration) => enumeration.take(wanted).await,
+        }
+    }
 }
 
 /// A validated, planned TraceQL query.
@@ -1795,26 +2154,46 @@ impl PreparedTraceQl {
         })
     }
 
-    /// Candidates from every shard, merged into global result order
-    /// `(start, trace ID)`.
+    /// Candidates from every shard, listed as they are taken in global
+    /// result order `(start, trace ID)`.
+    async fn enumerate<'a>(
+        &'a self,
+        shards: &[&'a TraceDb],
+        permits: Option<&'a tokio::sync::Semaphore>,
+        namespace: &'a Namespace,
+        range: (u64, u64),
+    ) -> Result<Groups<'a>> {
+        Ok(Groups::Enumerated(Box::new(
+            Enumeration::new(
+                shards,
+                permits,
+                namespace,
+                range,
+                &self.plan.pushdown,
+                (self.now, self.existential),
+            )
+            .await?,
+        )))
+    }
+
+    /// Every candidate from every shard, each shard's listed whole and then
+    /// merged into global result order `(start, trace ID)`: what
+    /// [`Self::enumerate`] lists, the way it was listed before it.
+    #[cfg(test)]
     async fn candidates(
         &self,
         shards: &[&TraceDb],
-        permits: Option<&tokio::sync::Semaphore>,
         namespace: &Namespace,
         range: (u64, u64),
     ) -> Result<Vec<CandidateGroup>> {
-        let per_shard = futures::future::try_join_all(shards.iter().map(|database| async {
-            let _permit = acquire(permits).await?;
-            database
-                .ordered_candidates_for(
-                    namespace,
-                    range,
-                    &self.plan.pushdown,
-                    self.now,
-                    self.existential,
-                )
-                .await
+        let per_shard = futures::future::try_join_all(shards.iter().map(|database| {
+            database.ordered_candidates_for(
+                namespace,
+                range,
+                &self.plan.pushdown,
+                self.now,
+                self.existential,
+            )
         }))
         .await?;
         Ok(group_candidates(per_shard))
@@ -1827,7 +2206,7 @@ impl PreparedTraceQl {
         shards: &[&TraceDb],
         permits: Option<&tokio::sync::Semaphore>,
         namespace: &Namespace,
-        ordered: Vec<CandidateGroup>,
+        ordered: &mut Groups<'_>,
         options: &QueryOptions,
     ) -> Result<Vec<T>> {
         let Self {
@@ -1846,7 +2225,6 @@ impl PreparedTraceQl {
             .iter()
             .map(|_| PageMemo::default())
             .collect::<Vec<_>>();
-        let mut remaining = ordered.into_iter();
         while results.len() < options.limit {
             // Low-hit queries would otherwise walk their candidates in many small
             // sequential round trips, so batches double while they come up short.
@@ -1855,7 +2233,7 @@ impl PreparedTraceQl {
                 .max(previous * 2)
                 .min(search_batch_max());
             previous = wanted;
-            let batch = remaining.by_ref().take(wanted).collect::<Vec<_>>();
+            let batch = ordered.take(wanted).await?;
             if batch.is_empty() {
                 break;
             }
@@ -2009,6 +2387,7 @@ async fn acquire(
 
 /// Merges per-shard candidates by trace ID into global result order
 /// `(start, trace ID)`.
+#[cfg(test)]
 fn group_candidates(per_shard: Vec<Vec<Located>>) -> Vec<CandidateGroup> {
     let mut groups = HashMap::<TraceId, CandidateGroup>::new();
     for (shard, located) in per_shard.into_iter().enumerate() {
@@ -2271,4 +2650,89 @@ fn scope_context_bytes(scope_spans: &ScopeSpans) -> Vec<u8> {
         .unwrap_or_default();
     bytes.extend_from_slice(scope_spans.schema_url.as_bytes());
     bytes
+}
+
+/// What [`execute_traceql`] lists for `source`, listed whole the way it
+/// was before candidates were listed as they go.
+#[cfg(test)]
+pub(super) async fn listed_candidates(
+    shards: &[&TraceDb],
+    namespace: &Namespace,
+    range: (u64, u64),
+    source: &str,
+    options: QueryOptions,
+) -> Result<Vec<CandidateGroup>> {
+    let prepared = PreparedTraceQl::new(source, &options)?;
+    prepared.candidates(shards, namespace, range).await
+}
+
+/// What [`execute_traceql`] lists for `source`, taken `chunk` groups at a
+/// time (`full` scanning every segment first), with what listing did after
+/// the first chunk and at the end.
+#[cfg(test)]
+pub(super) async fn enumerated_candidates(
+    shards: &[&TraceDb],
+    namespace: &Namespace,
+    range: (u64, u64),
+    source: &str,
+    (chunk, full): (usize, bool),
+) -> Result<(Vec<CandidateGroup>, EnumerationStats, EnumerationStats)> {
+    let prepared = PreparedTraceQl::new(source, &QueryOptions::default())?;
+    let mut enumeration = Enumeration::new(
+        shards,
+        None,
+        namespace,
+        range,
+        &prepared.plan.pushdown,
+        (prepared.now, prepared.existential),
+    )
+    .await?;
+    if full {
+        enumeration.force_full();
+    }
+    let mut groups = enumeration.take(chunk).await?;
+    let first = enumeration.stats();
+    loop {
+        let more = enumeration.take(chunk).await?;
+        if more.is_empty() {
+            break;
+        }
+        groups.extend(more);
+    }
+    Ok((groups, first, enumeration.stats()))
+}
+
+/// [`execute_traceql`], or with `trace_ids` [`execute_traceql_ids`], over
+/// candidates listed whole as before.
+#[cfg(test)]
+pub(super) async fn execute_listed<T: Hit>(
+    shards: &[&TraceDb],
+    namespace: &Namespace,
+    range: (u64, u64),
+    source: &str,
+    options: QueryOptions,
+    trace_ids: Option<&[TraceId]>,
+) -> Result<Vec<T>> {
+    let prepared = PreparedTraceQl::new(source, &options)?;
+    let mut listed = prepared.candidates(shards, namespace, range).await?;
+    if let Some(trace_ids) = trace_ids {
+        let wanted = trace_ids.iter().copied().collect::<HashSet<_>>();
+        listed.retain(|group| wanted.contains(&group.trace_id));
+        if listed.len() != wanted.len() {
+            return Err(Error::Unavailable(format!(
+                "{} of {} candidate traces are not visible on this replica yet",
+                wanted.len() - listed.len(),
+                wanted.len()
+            )));
+        }
+    }
+    prepared
+        .evaluate(
+            shards,
+            None,
+            namespace,
+            &mut Groups::Listed(listed.into_iter()),
+            &options,
+        )
+        .await
 }

@@ -321,7 +321,8 @@ async fn encode_traces(
 }
 
 /// Cuts one segment's pages, numbered from `sequence`, which it advances,
-/// into `jobs`, and writes their trace locators.
+/// into `jobs`, and writes their trace locators and one page-time index
+/// record covering them.
 fn plan_segment(
     ops: &mut Vec<RecordOp>,
     (namespace, segment): (&Namespace, SegmentId),
@@ -352,9 +353,20 @@ fn plan_segment(
         );
     }
     let mut builder = PageBuilder::new(page_config.clone())?;
+    let first_sequence = *sequence;
+    // Each page's trace time bounds, as its metadata will record them.
+    let mut page_times = Vec::new();
     let mut cut_page = |mut traces: Vec<EncodedTrace>| -> Result<()> {
         // In directory order, which `Page::assemble` keeps.
         traces.sort_by_key(|trace| trace.trace().trace_id);
+        page_times.push(
+            traces
+                .iter()
+                .map(|trace| trace.trace().timestamp_range())
+                .fold((u64::MAX, 0), |(min, max), (low, high)| {
+                    (min.min(low), max.max(high))
+                }),
+        );
         let id = PageWriteId {
             segment,
             sequence: *sequence,
@@ -391,6 +403,13 @@ fn plan_segment(
     }
     if let Some(completed) = builder.finish_encoded() {
         cut_page(completed)?;
+    }
+    if !page_times.is_empty() {
+        ops.push(RecordOp::put_with_ttl(
+            page_times_key(namespace, segment, first_sequence),
+            encode_page_times(&page_times)?,
+            retention.physical_ttl,
+        ));
     }
     ops.push(RecordOp::put_with_ttl(
         next_sequence_key(namespace, segment),

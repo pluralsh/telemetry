@@ -25,9 +25,11 @@ fn error_status(error: Error) -> Status {
         Error::Corrupt(_) | Error::Json(_) | Error::Protobuf(_) | Error::Compression(_) => {
             Status::internal(error.to_string())
         }
-        Error::Backpressure | Error::Unavailable(_) | Error::Storage(_) | Error::Shard(_) => {
-            Status::unavailable(error.to_string())
-        }
+        Error::Backpressure
+        | Error::ReadBackpressure
+        | Error::Unavailable(_)
+        | Error::Storage(_)
+        | Error::Shard(_) => Status::unavailable(error.to_string()),
     }
 }
 

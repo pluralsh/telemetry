@@ -10,6 +10,11 @@ pub enum Error {
     /// compaction catches up.
     #[error("writer is at capacity, retry later")]
     Backpressure,
+    /// A query could not reserve the read budget that bounds the memory
+    /// concurrent searches hold while listing candidates. Unrelated to the
+    /// write path.
+    #[error("reads are at capacity: concurrent queries hold the candidate budget, retry later")]
+    ReadBackpressure,
     #[error("Traces is temporarily unavailable: {0}")]
     Unavailable(String),
     #[error("corrupt Traces record: {0}")]
@@ -35,6 +40,7 @@ impl Error {
         match self {
             Self::Invalid(message) => Self::Invalid(message.clone()),
             Self::Backpressure => Self::Backpressure,
+            Self::ReadBackpressure => Self::ReadBackpressure,
             Self::Unavailable(message) => Self::Unavailable(message.clone()),
             Self::Corrupt(message) => Self::Corrupt(message.clone()),
             Self::Storage(error) => Self::Storage(error.clone()),
@@ -53,6 +59,7 @@ impl Error {
             Self::TraceQl(crate::traceql::QueryError::Limit(_)) => "limit",
             Self::TraceQl(_) => "invalid",
             Self::Backpressure => "backpressure",
+            Self::ReadBackpressure => "read_backpressure",
             Self::Unavailable(_) | Self::Shard(_) => "unavailable",
             Self::Storage(_) => "storage",
             Self::Corrupt(_) | Self::Json(_) | Self::Protobuf(_) | Self::Compression(_) => {

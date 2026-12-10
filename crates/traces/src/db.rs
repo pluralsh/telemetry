@@ -35,11 +35,12 @@ use tokio::sync::Mutex;
 use crate::codec::{
     LOCATOR_SEGMENT, PageRef, PageTrace, StoredPageMetadata, TraceHead, TraceLocator,
     continuation_key, continuation_prefix, decode_head, decode_head_trace_id, decode_indices,
-    decode_locator, decode_metadata, decode_metadata_sequence, decode_posting_sequence,
-    decode_posting_value, decode_sequence, encode_head, encode_indices, encode_locator,
-    encode_metadata, encode_sequence, field_posting_key, field_scan_prefix, field_value_prefix,
-    head_key, head_namespace_prefix, metadata_key, metadata_prefix, next_sequence_key, payload_key,
-    posting_key, segment_for, segment_prefix, value_subrange,
+    decode_locator, decode_metadata, decode_metadata_sequence, decode_page_times,
+    decode_page_times_sequence, decode_posting_sequence, decode_posting_value, decode_sequence,
+    encode_head, encode_indices, encode_locator, encode_metadata, encode_page_times,
+    encode_sequence, field_posting_key, field_scan_prefix, field_value_prefix, head_key,
+    head_namespace_prefix, metadata_key, metadata_prefix, next_sequence_key, page_times_key,
+    page_times_prefix, payload_key, posting_key, segment_for, segment_prefix, value_subrange,
 };
 
 /// Concurrent storage reads per query stage.
@@ -201,6 +202,11 @@ pub struct TraceDb {
     retention: Option<Duration>,
     /// `PageConfig::max_size_bytes`, which writes split traces to fit.
     max_page_bytes: usize,
+    /// Bounds the memory concurrent TraceQL searches hold in candidates.
+    candidate_budget: query::CandidateBudget,
+    /// Lists every TraceQL candidate in range before evaluating any, as
+    /// searches did before they listed candidates as they go.
+    full_enumeration: bool,
 }
 
 impl TraceDb {
@@ -350,6 +356,8 @@ impl TraceDb {
             merge_holds,
             retention: config.retention,
             max_page_bytes: config.page.max_size_bytes,
+            candidate_budget: query::CandidateBudget::new(query::CANDIDATE_BUDGET_BYTES),
+            full_enumeration: false,
         })
     }
 
@@ -400,6 +408,8 @@ impl TraceDb {
             merge_holds: MergeHolds::default(),
             retention: config.retention,
             max_page_bytes: config.page.max_size_bytes,
+            candidate_budget: query::CandidateBudget::new(query::CANDIDATE_BUDGET_BYTES),
+            full_enumeration: false,
         })
     }
 
@@ -598,5 +608,7 @@ fn unix_time_ms() -> Result<u64> {
     common::time::checked_now_ms().map_err(|error| Error::Invalid(error.to_string()))
 }
 
+#[cfg(test)]
+mod enumerate_tests;
 #[cfg(test)]
 mod tests;

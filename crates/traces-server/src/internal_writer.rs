@@ -182,6 +182,7 @@ fn traces_status(error: plural_traces::Error) -> Status {
     match error {
         plural_traces::Error::Invalid(_) => Status::invalid_argument(error.to_string()),
         plural_traces::Error::Backpressure
+        | plural_traces::Error::ReadBackpressure
         | plural_traces::Error::Unavailable(_)
         | plural_traces::Error::Storage(_) => Status::unavailable(error.to_string()),
         plural_traces::Error::Corrupt(_)
