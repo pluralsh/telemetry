@@ -3,8 +3,8 @@
 Every operation returns the same normalized result dict the gRPC client
 produces, so the fuzzer compares them directly. The model encodes intended
 behaviour: path normalization, implicit parent creation on writes and renames,
-error kinds, directory-entry order (UTF-8 byte order), glob walk order, and
-grep's line scanning, context, binary skipping, and limits.
+error kinds, directory-entry order (UTF-8 byte order), tree and glob walk order,
+and grep's line scanning, context, binary skipping, and limits.
 """
 
 from __future__ import annotations
@@ -191,6 +191,10 @@ def unary_limit_error() -> FsError:
 class Limits:
     max_unary_bytes: int = 8 * 1024 * 1024
     max_file_size_bytes: int = 1024 * 1024 * 1024
+    default_tree_results: int = 1000
+    max_tree_results: int = 10000
+    default_tree_depth: int = 32
+    max_tree_depth: int = 256
     default_glob_results: int = 1000
     max_glob_results: int = 10000
     default_grep_matches: int = 100
@@ -873,6 +877,44 @@ class Model:
 
     def op_absolute(self, op: dict[str, Any]) -> dict[str, Any]:
         return self.op_resolve(op)
+
+    def op_tree(self, op: dict[str, Any]) -> dict[str, Any]:
+        limits = self.limits
+        max_depth = limit(
+            op.get("max_depth", 0), limits.default_tree_depth, limits.max_tree_depth
+        )
+        max_results = limit(
+            op.get("max_results", 0),
+            limits.default_tree_results,
+            limits.max_tree_results,
+        )
+        try:
+            path = normalize(op["path"])
+            node = self._resolve(self.root(op["tenant"]), path)
+            if not isinstance(node, Dir):
+                raise FsError("not_directory", path)
+        except FsError as error:
+            return {"entries": [], "error": error.describe()}
+
+        entries: list[list[str]] = []
+        stack = [(path, iter(sorted(node.children.items())))]
+        while stack and len(entries) < max_results:
+            parent, children = stack[-1]
+            item = next(children, None)
+            if item is None:
+                stack.pop()
+                continue
+            if len(entries) >= limits.max_scanned_entries:
+                return {
+                    "entries": entries,
+                    "error": FsError("resource_exhausted").describe(),
+                }
+            name, child = item
+            path = join(parent, name)
+            entries.append([path, name, kind_name(child)])
+            if isinstance(child, Dir) and len(stack) < max_depth:
+                stack.append((path, iter(sorted(child.children.items()))))
+        return {"entries": entries}
 
     def op_glob(self, op: dict[str, Any]) -> dict[str, Any]:
         limits = self.limits

@@ -32,11 +32,15 @@ impl Default for Config {
     }
 }
 
-/// Defaults and caps for Glob and Grep requests. A request value of zero uses
+/// Defaults and caps for Tree, Glob, and Grep requests. A request value of zero uses
 /// the default; larger values are capped at the maximum.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchLimits {
+    pub default_tree_results: u32,
+    pub max_tree_results: u32,
+    pub default_tree_depth: u32,
+    pub max_tree_depth: u32,
     pub default_glob_results: u32,
     pub max_glob_results: u32,
     pub default_grep_matches: u32,
@@ -46,7 +50,7 @@ pub struct SearchLimits {
     pub max_grep_file_size_bytes: u64,
     /// Files one Grep request searches at once.
     pub grep_concurrency: u32,
-    /// Directory entries one Glob or Grep walk may read before failing with
+    /// Directory entries one Tree, Glob, or Grep walk may read before failing with
     /// RESOURCE_EXHAUSTED.
     pub max_scanned_entries: u64,
     /// Seconds one Grep request may spend searching before failing with
@@ -57,6 +61,10 @@ pub struct SearchLimits {
 impl Default for SearchLimits {
     fn default() -> Self {
         Self {
+            default_tree_results: 1000,
+            max_tree_results: 10_000,
+            default_tree_depth: 32,
+            max_tree_depth: 256,
             default_glob_results: 1000,
             max_glob_results: 10_000,
             default_grep_matches: 100,
@@ -81,6 +89,16 @@ impl SearchLimits {
             );
         }
         let pairs = [
+            (
+                "tree_results",
+                self.default_tree_results as u64,
+                self.max_tree_results as u64,
+            ),
+            (
+                "tree_depth",
+                self.default_tree_depth as u64,
+                self.max_tree_depth as u64,
+            ),
             (
                 "glob_results",
                 self.default_glob_results as u64,
@@ -180,5 +198,28 @@ mod tests {
             ..Config::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_tree_limit_pairs() {
+        let defaults = SearchLimits::default();
+        assert_eq!(
+            (defaults.default_tree_results, defaults.max_tree_results),
+            (1000, 10_000)
+        );
+        assert_eq!(
+            (defaults.default_tree_depth, defaults.max_tree_depth),
+            (32, 256)
+        );
+
+        for (yaml, expected) in [
+            ("default_tree_results: 0", "tree_results"),
+            ("max_tree_results: 999", "tree_results"),
+            ("default_tree_depth: 0", "tree_depth"),
+            ("max_tree_depth: 31", "tree_depth"),
+        ] {
+            let search: SearchLimits = serde_yaml::from_str(yaml).unwrap();
+            assert!(search.validate().unwrap_err().contains(expected));
+        }
     }
 }

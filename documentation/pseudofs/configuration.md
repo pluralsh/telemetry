@@ -72,14 +72,16 @@ store.
   before deletion, so streams that began before an overwrite can finish.
   Streams of a replaced file that run longer than this may fail.
 
-`search` bounds `Glob` and `Grep` requests. A request value of zero uses
+`search` bounds `Tree`, `Glob`, and `Grep` requests. A request value of zero
+uses `default_tree_depth` (32), `default_tree_results` (1000),
 `default_glob_results` (1000), `default_grep_matches` (100), or
 `default_grep_file_size_bytes` (16 MiB); larger values are capped at
-`max_glob_results` (10000), `max_grep_matches` (1000), and
-`max_grep_file_size_bytes` (64 MiB). `max_grep_context_lines` (100) caps
-before and after context. `grep_concurrency` (8) is the number of files one
-`Grep` request searches at once. `max_scanned_entries` (1,000,000) bounds the
-directory entries one `Glob` or `Grep` walk may examine before failing with
+`max_tree_depth` (256), `max_tree_results` (10000), `max_glob_results`
+(10000), `max_grep_matches` (1000), and `max_grep_file_size_bytes` (64 MiB).
+`max_grep_context_lines` (100) caps before and after context.
+`grep_concurrency` (8) is the number of files one `Grep` request searches at
+once. `max_scanned_entries` (1,000,000) bounds the directory entries one
+`Tree`, `Glob`, or `Grep` walk may examine before failing with
 `RESOURCE_EXHAUSTED`. `max_grep_seconds` (30) bounds how long one `Grep`
 request searches; time spent waiting for the client to read matches does not
 count. It then fails with `RESOURCE_EXHAUSTED` after the matches already sent.

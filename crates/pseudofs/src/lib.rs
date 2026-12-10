@@ -16,7 +16,7 @@ pub use config::{BlobConfig, Config};
 pub use db::{FileUpload, PseudoFs, normalize_path, validate_tenant};
 pub use error::{Error, Result};
 pub use model::{DirectoryEntry, Durability, FileHandle, FileKind, FileStat};
-pub use search::{GlobOptions, GrepLine, GrepMatch, GrepOptions};
+pub use search::{GlobOptions, GrepLine, GrepMatch, GrepOptions, TreeOptions};
 
 /// Persisted SlateDB segment extractor identifier.
 pub const SEGMENT_EXTRACTOR_NAME: &str = codec::SEGMENT_EXTRACTOR_NAME;

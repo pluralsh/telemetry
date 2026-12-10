@@ -25,6 +25,24 @@ contain bytes. Uploaded bytes remain invisible until the stream completes and
 its new file generation is atomically published. A failed stream is aborted
 and does not replace an existing file.
 
+`Tree` streams a snapshot-consistent listing of the descendants of a directory
+as `DirectoryEntry` messages in depth-first order. Each descendant directory
+is emitted before its children, and siblings are visited in UTF-8 byte order.
+The requested directory is at depth 0 and is omitted. At `max_depth: 1`,
+the listing matches `Iterdir` subject to the Tree result and scan limits.
+
+`max_depth` and `max_results` use the server's defaults when zero or omitted.
+The `search` configuration sets `default_tree_depth` (32), `max_tree_depth`
+(256), `default_tree_results` (1,000), and `max_tree_results` (10,000). The
+server caps larger requests at the configured maximums. Reaching the result
+limit ends the stream successfully. A walk that exceeds `max_scanned_entries`
+ends with `RESOURCE_EXHAUSTED` after the entries already streamed. The walk
+stops when the client cancels the stream.
+
+A missing path returns `NOT_FOUND` with detail kind `not_found`. A file at
+the requested path or along it returns `FAILED_PRECONDITION` with detail kind
+`not_directory`.
+
 `Glob` streams the paths matching an absolute pattern, depth-first, as
 `DirectoryEntry` messages. Within a path component, `*` matches any run of
 characters, `?` one character, `[abc]`/`[a-z]` a character class, `[!abc]` its
@@ -83,10 +101,10 @@ uploaded; the background uploader copies it to the remote store, retrying
 across restarts, so the local blob directory must be persistent.
 
 Filesystem failures use canonical gRPC status codes and include a serialized
-`ErrorDetail` in status details. `RESOURCE_EXHAUSTED` means a size limit
-(including the unary limits) was exceeded or the local blob directory stayed
-full of blobs awaiting upload for the whole write timeout;
-`UNAVAILABLE` means the local or remote blob store failed.
+`ErrorDetail` in status details. `RESOURCE_EXHAUSTED` means a size limit or
+search budget was exceeded, or the local blob directory stayed full of blobs
+awaiting upload for the whole write timeout. `UNAVAILABLE` means the local or
+remote blob store failed.
 
 An adapter for Monty or another runtime should translate its OS progress events
 directly to these methods. The `Open` response is a stateless path/mode handle;
