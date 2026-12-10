@@ -1091,7 +1091,7 @@ _Appears in:_
 
 
 
-PseudoFSSearchSpec bounds Glob and Grep requests. Requests that leave a
+PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
 limit unset use its default; larger requested values are capped.
 
 
@@ -1101,6 +1101,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `defaultTreeDepth` _integer_ |  | 32 | Minimum: 1 <br /> |
+| `maxTreeDepth` _integer_ |  | 256 | Minimum: 1 <br /> |
+| `defaultTreeResults` _integer_ |  | 1000 | Minimum: 1 <br /> |
+| `maxTreeResults` _integer_ |  | 10000 | Minimum: 1 <br /> |
 | `defaultGlobResults` _integer_ |  | 1000 | Minimum: 1 <br /> |
 | `maxGlobResults` _integer_ |  | 10000 | Minimum: 1 <br /> |
 | `defaultGrepMatches` _integer_ |  | 100 | Minimum: 1 <br /> |
@@ -1109,7 +1113,7 @@ _Appears in:_
 | `defaultGrepFileSizeBytes` _integer_ |  | 16777216 | Minimum: 1 <br /> |
 | `maxGrepFileSizeBytes` _integer_ |  | 67108864 | Minimum: 1 <br /> |
 | `grepConcurrency` _integer_ | GrepConcurrency is how many files one Grep request searches at once. | 8 | Minimum: 1 <br /> |
-| `maxScannedEntries` _integer_ | MaxScannedEntries is how many directory entries one Glob or Grep walk<br />may read before failing with RESOURCE_EXHAUSTED. | 1000000 | Minimum: 1 <br /> |
+| `maxScannedEntries` _integer_ | MaxScannedEntries is how many directory entries one Tree, Glob, or Grep<br />walk may read before failing with RESOURCE_EXHAUSTED. | 1000000 | Minimum: 1 <br /> |
 | `maxGrepSeconds` _integer_ | MaxGrepSeconds is how long one Grep request may search before failing<br />with RESOURCE_EXHAUSTED after the matches already sent. | 30 | Minimum: 1 <br /> |
 
 

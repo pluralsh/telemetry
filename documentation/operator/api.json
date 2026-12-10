@@ -3060,6 +3060,14 @@
               "name": "search",
               "rules": [
                 {
+                  "message": "defaultTreeDepth must not exceed maxTreeDepth",
+                  "rule": "!has(self.defaultTreeDepth) || !has(self.maxTreeDepth) || self.defaultTreeDepth \u003c= self.maxTreeDepth"
+                },
+                {
+                  "message": "defaultTreeResults must not exceed maxTreeResults",
+                  "rule": "!has(self.defaultTreeResults) || !has(self.maxTreeResults) || self.defaultTreeResults \u003c= self.maxTreeResults"
+                },
+                {
                   "message": "defaultGlobResults must not exceed maxGlobResults",
                   "rule": "!has(self.defaultGlobResults) || !has(self.maxGlobResults) || self.defaultGlobResults \u003c= self.maxGlobResults"
                 },
@@ -3092,9 +3100,49 @@
           "appearsIn": [
             "PseudoFSConfigSpec"
           ],
-          "doc": "PseudoFSSearchSpec bounds Glob and Grep requests. Requests that leave a\nlimit unset use its default; larger requested values are capped.",
+          "doc": "PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a\nlimit unset use its default; larger requested values are capped.",
           "enumValues": [],
           "fields": [
+            {
+              "default": "32",
+              "doc": "",
+              "name": "defaultTreeDepth",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Minimum: 1"
+              ]
+            },
+            {
+              "default": "256",
+              "doc": "",
+              "name": "maxTreeDepth",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Minimum: 1"
+              ]
+            },
+            {
+              "default": "1000",
+              "doc": "",
+              "name": "defaultTreeResults",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Minimum: 1"
+              ]
+            },
+            {
+              "default": "10000",
+              "doc": "",
+              "name": "maxTreeResults",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Minimum: 1"
+              ]
+            },
             {
               "default": "1000",
               "doc": "",
@@ -3177,7 +3225,7 @@
             },
             {
               "default": "1000000",
-              "doc": "MaxScannedEntries is how many directory entries one Glob or Grep walk\nmay read before failing with RESOURCE_EXHAUSTED.",
+              "doc": "MaxScannedEntries is how many directory entries one Tree, Glob, or Grep\nwalk may read before failing with RESOURCE_EXHAUSTED.",
               "name": "maxScannedEntries",
               "rules": [],
               "type": "integer",
@@ -3200,6 +3248,14 @@
           "name": "PseudoFSSearchSpec",
           "resource": {},
           "rules": [
+            {
+              "message": "defaultTreeDepth must not exceed maxTreeDepth",
+              "rule": "!has(self.defaultTreeDepth) || !has(self.maxTreeDepth) || self.defaultTreeDepth \u003c= self.maxTreeDepth"
+            },
+            {
+              "message": "defaultTreeResults must not exceed maxTreeResults",
+              "rule": "!has(self.defaultTreeResults) || !has(self.maxTreeResults) || self.defaultTreeResults \u003c= self.maxTreeResults"
+            },
             {
               "message": "defaultGlobResults must not exceed maxGlobResults",
               "rule": "!has(self.defaultGlobResults) || !has(self.maxGlobResults) || self.defaultGlobResults \u003c= self.maxGlobResults"

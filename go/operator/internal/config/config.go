@@ -263,6 +263,10 @@ func renderPseudoFS(pseudofs *telemetryv1alpha1.PseudoFS) (Result, error) {
 
 func renderPseudoFSSearchConfig(spec telemetryv1alpha1.PseudoFSSearchSpec) (renderPseudoFSSearch, error) {
 	search := renderPseudoFSSearch{
+		DefaultTreeDepth:         int64Value(spec.DefaultTreeDepth, 32),
+		MaxTreeDepth:             int64Value(spec.MaxTreeDepth, 256),
+		DefaultTreeResults:       int64Value(spec.DefaultTreeResults, 1000),
+		MaxTreeResults:           int64Value(spec.MaxTreeResults, 10000),
 		DefaultGlobResults:       int64Value(spec.DefaultGlobResults, 1000),
 		MaxGlobResults:           int64Value(spec.MaxGlobResults, 10000),
 		DefaultGrepMatches:       int64Value(spec.DefaultGrepMatches, 100),
@@ -279,6 +283,8 @@ func renderPseudoFSSearchConfig(spec telemetryv1alpha1.PseudoFSSearchSpec) (rend
 		defaultValue int64
 		maxValue     int64
 	}{
+		{"TreeDepth", search.DefaultTreeDepth, search.MaxTreeDepth},
+		{"TreeResults", search.DefaultTreeResults, search.MaxTreeResults},
 		{"GlobResults", search.DefaultGlobResults, search.MaxGlobResults},
 		{"GrepMatches", search.DefaultGrepMatches, search.MaxGrepMatches},
 		{"GrepFileSizeBytes", search.DefaultGrepFileSizeBytes, search.MaxGrepFileSizeBytes},
@@ -1237,6 +1243,10 @@ type renderPseudoFSBlobs struct {
 	GCGraceSeconds     int64  `json:"gc_grace_seconds"`
 }
 type renderPseudoFSSearch struct {
+	DefaultTreeDepth         int64 `json:"default_tree_depth"`
+	MaxTreeDepth             int64 `json:"max_tree_depth"`
+	DefaultTreeResults       int64 `json:"default_tree_results"`
+	MaxTreeResults           int64 `json:"max_tree_results"`
 	DefaultGlobResults       int64 `json:"default_glob_results"`
 	MaxGlobResults           int64 `json:"max_glob_results"`
 	DefaultGrepMatches       int64 `json:"default_grep_matches"`

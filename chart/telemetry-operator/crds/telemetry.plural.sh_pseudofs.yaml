@@ -128,7 +128,7 @@ spec:
                   search:
                     default: {}
                     description: |-
-                      PseudoFSSearchSpec bounds Glob and Grep requests. Requests that leave a
+                      PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
                       limit unset use its default; larger requested values are capped.
                     properties:
                       defaultGlobResults:
@@ -143,6 +143,16 @@ spec:
                         type: integer
                       defaultGrepMatches:
                         default: 100
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      defaultTreeDepth:
+                        default: 32
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      defaultTreeResults:
+                        default: 1000
                         format: int64
                         minimum: 1
                         type: integer
@@ -184,13 +194,29 @@ spec:
                       maxScannedEntries:
                         default: 1000000
                         description: |-
-                          MaxScannedEntries is how many directory entries one Glob or Grep walk
-                          may read before failing with RESOURCE_EXHAUSTED.
+                          MaxScannedEntries is how many directory entries one Tree, Glob, or Grep
+                          walk may read before failing with RESOURCE_EXHAUSTED.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      maxTreeDepth:
+                        default: 256
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      maxTreeResults:
+                        default: 10000
                         format: int64
                         minimum: 1
                         type: integer
                     type: object
                     x-kubernetes-validations:
+                    - message: defaultTreeDepth must not exceed maxTreeDepth
+                      rule: '!has(self.defaultTreeDepth) || !has(self.maxTreeDepth)
+                        || self.defaultTreeDepth <= self.maxTreeDepth'
+                    - message: defaultTreeResults must not exceed maxTreeResults
+                      rule: '!has(self.defaultTreeResults) || !has(self.maxTreeResults)
+                        || self.defaultTreeResults <= self.maxTreeResults'
                     - message: defaultGlobResults must not exceed maxGlobResults
                       rule: '!has(self.defaultGlobResults) || !has(self.maxGlobResults)
                         || self.defaultGlobResults <= self.maxGlobResults'

@@ -70,12 +70,26 @@ type PseudoFSBlobsSpec struct {
 	GCGraceSeconds *int64 `json:"gcGraceSeconds,omitempty"`
 }
 
-// PseudoFSSearchSpec bounds Glob and Grep requests. Requests that leave a
+// PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
 // limit unset use its default; larger requested values are capped.
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultTreeDepth) || !has(self.maxTreeDepth) || self.defaultTreeDepth <= self.maxTreeDepth",message="defaultTreeDepth must not exceed maxTreeDepth"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultTreeResults) || !has(self.maxTreeResults) || self.defaultTreeResults <= self.maxTreeResults",message="defaultTreeResults must not exceed maxTreeResults"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGlobResults) || !has(self.maxGlobResults) || self.defaultGlobResults <= self.maxGlobResults",message="defaultGlobResults must not exceed maxGlobResults"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGrepMatches) || !has(self.maxGrepMatches) || self.defaultGrepMatches <= self.maxGrepMatches",message="defaultGrepMatches must not exceed maxGrepMatches"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGrepFileSizeBytes) || !has(self.maxGrepFileSizeBytes) || self.defaultGrepFileSizeBytes <= self.maxGrepFileSizeBytes",message="defaultGrepFileSizeBytes must not exceed maxGrepFileSizeBytes"
 type PseudoFSSearchSpec struct {
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=32
+	DefaultTreeDepth *int64 `json:"defaultTreeDepth,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=256
+	MaxTreeDepth *int64 `json:"maxTreeDepth,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=1000
+	DefaultTreeResults *int64 `json:"defaultTreeResults,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=10000
+	MaxTreeResults *int64 `json:"maxTreeResults,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=1000
 	DefaultGlobResults *int64 `json:"defaultGlobResults,omitempty"`
@@ -101,8 +115,8 @@ type PseudoFSSearchSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=8
 	GrepConcurrency *int32 `json:"grepConcurrency,omitempty"`
-	// MaxScannedEntries is how many directory entries one Glob or Grep walk
-	// may read before failing with RESOURCE_EXHAUSTED.
+	// MaxScannedEntries is how many directory entries one Tree, Glob, or Grep
+	// walk may read before failing with RESOURCE_EXHAUSTED.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=1000000
 	MaxScannedEntries *int64 `json:"maxScannedEntries,omitempty"`

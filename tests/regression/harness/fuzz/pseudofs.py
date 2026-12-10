@@ -6,8 +6,8 @@ randomized tree and checks every mutation's result against the model; some
 rounds also run concurrent race scenarios in a scratch tenant and check that
 readers never see torn, lost, or corrupt state, and every few rounds the
 server is SIGKILLed and restarted to check that acknowledged writes survive.
-Queries then compare reads, ranges, stat, listing, glob, grep, and single
-timed mutations at each durability level against the model.
+Queries then compare reads, ranges, stat, listing, tree, glob, grep, and
+single timed mutations at each durability level against the model.
 """
 
 from __future__ import annotations
@@ -1234,6 +1234,7 @@ class PseudofsFuzz(FuzzProduct):
                 (8.0, "read.range"),
                 (3.0, "read.stream"),
                 (5.0, "iterdir"),
+                (5.0, "tree"),
                 (10.0, "glob"),
                 (10.0, "grep"),
                 (2.0, "resolve"),
@@ -1352,6 +1353,19 @@ class PseudofsFuzz(FuzzProduct):
             else self._pick_file(rng, files)
         )
         return {"op": "iterdir", "path": path}, "iterdir"
+
+    def _case_tree(self, rng, tenant, files, directories):
+        path = (
+            rng.choice(directories)
+            if not chance(rng, 0.1)
+            else self._pick_file(rng, files)
+        )
+        op: dict[str, Any] = {"op": "tree", "path": path}
+        if chance(rng, 0.35):
+            op["max_depth"] = rng.choice((0, 1, 2, 3, 8, 32, 1000))
+        if chance(rng, 0.3):
+            op["max_results"] = rng.choice((0, 1, 2, 5, 50, 20000))
+        return op, "tree"
 
     def _glob_pattern(
         self, rng: random.Random, files: list[str], directories: list[str]

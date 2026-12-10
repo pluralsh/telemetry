@@ -759,6 +759,11 @@ func TestRenderPseudoFSRejectsUnsatisfiableLimits(t *testing.T) {
 				DefaultGlobResults: lo.ToPtr(int64(20000)),
 			}},
 		},
+		"search tree default exceeds implicit max": {
+			Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: telemetryv1alpha1.PseudoFSSearchSpec{
+				DefaultTreeResults: lo.ToPtr(int64(20000)),
+			}},
+		},
 	}
 	for name, spec := range tests {
 		t.Run(name, func(t *testing.T) {
