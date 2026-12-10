@@ -754,3 +754,67 @@ async fn should_resolve_projections_from_the_index_only_where_fingerprints_are_s
     };
     assert_eq!(normalized(projected), normalized(full));
 }
+
+// ---------- Bounded sample read-ahead -------------------------------
+
+/// A range over many buckets yields each bucket's batch as it is read,
+/// before the rest of the range is read: the consumer charges batches to
+/// its memory reservation as they come, so they must not all be decoded
+/// first.
+#[tokio::test]
+async fn should_yield_bucket_batches_before_reading_the_whole_range() {
+    // given: one series with a sample in each of forty hour buckets
+    let hours = 40u32;
+    let mut b = MockMultiBucketQueryReaderBuilder::new();
+    for hour in 0..hours {
+        b.add_sample(
+            TimeBucket::hour(hour * 60),
+            labels("m", &[]),
+            MetricType::Gauge,
+            Sample::new(i64::from(hour) * 3_600_000 + 1_000, f64::from(hour)),
+        );
+    }
+    let reader = b.build();
+    let reads = reader.sample_reads();
+    let src = source(reader);
+    let range = TimeRange::new(0, i64::from(hours) * 3_600_000);
+    let series: Vec<ResolvedSeriesRef> = collect_ok(src.resolve(&sel_metric("m"), range))
+        .await
+        .into_iter()
+        .flat_map(|chunk| chunk.series.iter().cloned().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(series.len(), hours as usize);
+    reads.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    // when: the first batch is taken
+    let mut stream = Box::pin(src.samples(SamplesRequest::new(Arc::from(series), range)));
+    let first = stream.next().await.unwrap().unwrap();
+
+    // then: only the first few buckets have been read
+    assert_eq!(first.samples.values[0], vec![0.0]);
+    let read = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        read <= SAMPLE_INITIAL_READAHEAD,
+        "{read} buckets read before the first was yielded"
+    );
+
+    // and: the rest follow in bucket order
+    let mut values = vec![first.samples.values[0][0]];
+    while let Some(batch) = stream.next().await {
+        values.extend(batch.unwrap().samples.values[0].iter().copied());
+    }
+    assert_eq!(values, (0..hours).map(f64::from).collect::<Vec<_>>());
+}
+
+#[test]
+fn should_read_ahead_only_as_many_batches_as_fit_the_in_flight_bytes() {
+    // given / when / then: before any batch is seen, a few runs
+    assert_eq!(sample_readahead(None), SAMPLE_INITIAL_READAHEAD);
+    // small batches read ahead as far as the stage allows
+    assert_eq!(sample_readahead(Some(1 << 10)), SAMPLE_STAGE_READAHEAD);
+    assert_eq!(sample_readahead(Some(0)), SAMPLE_STAGE_READAHEAD);
+    // large ones only as many as fit
+    assert_eq!(sample_readahead(Some(SAMPLE_INFLIGHT_BYTES / 4)), 4);
+    // and one at a time once a single batch exceeds the bound
+    assert_eq!(sample_readahead(Some(SAMPLE_INFLIGHT_BYTES * 3)), 1);
+}

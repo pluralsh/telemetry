@@ -40,7 +40,7 @@ use super::source::{
 /// Cross-bucket readahead for resolve.
 const METADATA_STAGE_READAHEAD: usize = 32;
 
-/// Cross-bucket readahead for sample batching.
+/// Most runs a sample stream reads ahead; see [`sample_readahead`].
 const SAMPLE_STAGE_READAHEAD: usize = 32;
 
 /// Per-key index-fetch fan-out inside one bucket's resolve path. Worst-case
@@ -591,61 +591,137 @@ fn resolved_chunk(
 
 /// One [`SampleBatch`] per contiguous same-bucket run of the caller's series
 /// slice; series spanning buckets yield one batch per bucket. Operators merge.
+///
+/// Batches are yielded in order as they complete, so the consumer charges
+/// each to its memory reservation as it arrives rather than after every
+/// bucket of the range is decoded. Runs are read ahead concurrently, but
+/// only as many as keep [`SAMPLE_INFLIGHT_BYTES`] of decoded samples, sized
+/// by the largest batch seen so far, in flight beyond what was charged.
 fn samples_stream<R: QueryReader + 'static>(
     reader: Arc<R>,
     known: Arc<KnownFingerprints>,
     request: SamplesRequest,
 ) -> impl Stream<Item = Result<SampleBatch, QueryError>> + Send {
-    stream::once(async move {
-        match build_sample_batches(reader.as_ref(), &known, &request).await {
-            Ok(batches) => batches.into_iter().map(Ok).collect::<Vec<_>>(),
-            Err(e) => vec![Err(e)],
+    let runs = if request.series.is_empty() || request.time_range.is_empty() {
+        std::collections::VecDeque::new()
+    } else {
+        // Group contiguous same-bucket series into runs, preserving the
+        // caller's order inside each run.
+        contiguous_bucket_runs(&request.series).into()
+    };
+    let state = SampleRuns {
+        reader,
+        known,
+        request,
+        runs,
+        inflight: futures::stream::FuturesOrdered::new(),
+        largest: None,
+        failed: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        if state.failed {
+            return None;
+        }
+        state.refill();
+        match state.inflight.next().await? {
+            Ok((batch, bytes)) => {
+                state.largest = Some(state.largest.unwrap_or(0).max(bytes));
+                Some((Ok(batch), state))
+            }
+            Err(error) => {
+                state.failed = true;
+                Some((Err(error), state))
+            }
         }
     })
-    .flat_map(stream::iter)
 }
 
-/// Order-preserving: runs are dispatched concurrently up to
-/// [`SAMPLE_STAGE_READAHEAD`] but yielded via `buffered` so each batch's
-/// `series_range` indexes into the caller's `request.series`.
-async fn build_sample_batches<R: QueryReader + ?Sized>(
-    reader: &R,
-    known: &KnownFingerprints,
-    request: &SamplesRequest,
-) -> Result<Vec<SampleBatch>, QueryError> {
-    if request.series.is_empty() || request.time_range.is_empty() {
-        return Ok(Vec::new());
+/// Decoded sample bytes one sample stream may hold in batches read ahead of
+/// those the consumer has taken and charged: an eighth of the default
+/// per-query memory cap.
+const SAMPLE_INFLIGHT_BYTES: usize = 128 << 20;
+
+/// Runs read ahead before any batch's size is known.
+const SAMPLE_INITIAL_READAHEAD: usize = 4;
+
+type RunFuture = futures::future::BoxFuture<'static, Result<(SampleBatch, usize), QueryError>>;
+
+struct SampleRuns<R: ?Sized> {
+    reader: Arc<R>,
+    known: Arc<KnownFingerprints>,
+    request: SamplesRequest,
+    runs: std::collections::VecDeque<BucketRun>,
+    inflight: futures::stream::FuturesOrdered<RunFuture>,
+    /// Decoded bytes of the largest batch yet.
+    largest: Option<usize>,
+    failed: bool,
+}
+
+impl<R: QueryReader + ?Sized + 'static> SampleRuns<R> {
+    /// Runs to keep in flight: up to [`SAMPLE_STAGE_READAHEAD`], and no more
+    /// than fit [`SAMPLE_INFLIGHT_BYTES`] at the largest batch yet.
+    fn readahead(&self) -> usize {
+        sample_readahead(self.largest)
     }
 
-    // Group contiguous same-bucket series into runs, preserving the
-    // caller's order inside each run.
-    let runs = contiguous_bucket_runs(&request.series);
-
-    let time_range = request.time_range;
-    let edge_window_ms = request.edge_window_ms;
-    let out: Vec<SampleBatch> = stream::iter(runs.into_iter().map(|run| {
-        let series = request.series.clone();
-        async move {
-            let mut batch = build_batch_for_run(reader, run, series.clone(), time_range).await?;
-            if let Some(window_ms) = edge_window_ms {
-                batch.edges =
-                    series_edges(reader, known, &series, &batch, time_range, window_ms).await?;
-            }
-            Ok::<_, QueryError>(batch)
+    fn refill(&mut self) {
+        let readahead = self.readahead();
+        while self.inflight.len() < readahead
+            && let Some(run) = self.runs.pop_front()
+        {
+            let reader = Arc::clone(&self.reader);
+            let known = Arc::clone(&self.known);
+            let series = self.request.series.clone();
+            let time_range = self.request.time_range;
+            let edge_window_ms = self.request.edge_window_ms;
+            self.inflight.push_back(Box::pin(async move {
+                let mut batch =
+                    build_batch_for_run(reader.as_ref(), run, series.clone(), time_range).await?;
+                if let Some(window_ms) = edge_window_ms {
+                    batch.edges = series_edges(
+                        reader.as_ref(),
+                        &known,
+                        &series,
+                        &batch,
+                        time_range,
+                        window_ms,
+                    )
+                    .await?;
+                }
+                let bytes = sample_block_bytes(&batch.samples);
+                Ok::<_, QueryError>((batch, bytes))
+            }));
         }
-    }))
-    .buffered(SAMPLE_STAGE_READAHEAD)
-    .try_collect()
-    .await?;
+    }
+}
 
-    Ok(out)
+/// [`SampleRuns::readahead`] given the largest batch yet.
+fn sample_readahead(largest: Option<usize>) -> usize {
+    match largest {
+        None => SAMPLE_INITIAL_READAHEAD,
+        Some(bytes) => (SAMPLE_INFLIGHT_BYTES / bytes.max(1)).clamp(1, SAMPLE_STAGE_READAHEAD),
+    }
+}
+
+/// Decoded bytes of `block`, as the selectors charge them.
+fn sample_block_bytes(block: &SampleBlock) -> usize {
+    let floats = block.timestamps.iter().map(Vec::len).sum::<usize>();
+    let mut bytes = floats.saturating_mul(std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
+    for histograms in &block.histograms {
+        for histogram in histograms {
+            bytes = bytes.saturating_add(
+                super::operators::vector_selector::histogram_sample_bytes(histogram),
+            );
+        }
+    }
+    bytes
 }
 
 /// Sample reads are issued as one [`QueryReader::samples_many`] per metric
 /// name in the run, polled inside this task (never spawned), so storage can
-/// serve a metric's contiguous series with a single range scan. Worst-case
-/// in-flight batches = `SAMPLE_STAGE_READAHEAD`, still capped by the sharded
-/// reader's I/O permits. Metric names ride on the `ResolvedSeriesRef`,
+/// serve a metric's contiguous series with a single range scan. In-flight
+/// batches are bounded by [`sample_readahead`], and still capped by the
+/// sharded reader's I/O permits. Metric names ride on the `ResolvedSeriesRef`,
 /// populated by `resolve_one_bucket` — no forward-index lookup here.
 async fn build_batch_for_run<R: QueryReader + ?Sized>(
     reader: &R,
