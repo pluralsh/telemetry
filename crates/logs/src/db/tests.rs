@@ -5622,6 +5622,9 @@ mod block_index {
         );
         drop(permit);
         assert_eq!(db.memory.decode_available(), capacity);
+        // And reads after all that read what they did before it.
+        assert_eq!(list(&db, &namespace).await, indexed);
+        assert_eq!(db.memory.decode_available(), capacity, "budget leaked");
         db.close().await.unwrap();
     }
 

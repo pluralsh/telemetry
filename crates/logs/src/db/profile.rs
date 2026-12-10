@@ -1394,10 +1394,16 @@ impl slatedb::object_store::ObjectStore for SlowStore {
         tokio::time::sleep(self.latency).await;
         let result = self.inner.get_opts(location, options).await;
         if let Ok(read) = &result {
-            GET_BYTES.fetch_add(
-                (read.range.end - read.range.start) as u64,
-                Ordering::Relaxed,
-            );
+            let bytes = (read.range.end - read.range.start) as u64;
+            GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            // `PROFILE_MBPS` models each read's transfer at that rate, as one
+            // S3 connection streams, on top of its round trip.
+            if let Some(mbps) = std::env::var("PROFILE_MBPS")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+            {
+                tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / (mbps * 1e6))).await;
+            }
         }
         GET_SPANS
             .lock()
@@ -2512,6 +2518,29 @@ fn waves(spans: &[(Instant, Instant, String)]) -> Waves {
     }
 }
 
+/// The longest chain of reads each starting after the previous ended, as
+/// `waves` counts it, with the reads themselves.
+fn critical_chain(spans: &[(Instant, Instant, String)]) -> Vec<(Instant, Instant, String)> {
+    let mut by_end = spans.to_vec();
+    by_end.sort_by_key(|(_, end, _)| *end);
+    let mut chain = vec![(1usize, None::<usize>); by_end.len()];
+    for i in 0..by_end.len() {
+        for j in 0..i {
+            if by_end[j].1 <= by_end[i].0 && chain[j].0 + 1 > chain[i].0 {
+                chain[i] = (chain[j].0 + 1, Some(j));
+            }
+        }
+    }
+    let mut at = (0..by_end.len()).max_by_key(|&i| (chain[i].0, by_end[i].1));
+    let mut out = Vec::new();
+    while let Some(i) = at {
+        out.push(by_end[i].clone());
+        at = chain[i].1;
+    }
+    out.reverse();
+    out
+}
+
 #[test]
 fn waves_count_dependent_reads() {
     let origin = Instant::now();
@@ -3275,6 +3304,7 @@ async fn profile_window_in_run() {
             GET_BYTES.store(0, Ordering::Relaxed);
             ADMITTED_BYTES.store(0, Ordering::Relaxed);
             crate::db::PEAK_DECODE_BYTES.store(0, Ordering::Relaxed);
+            GET_SPANS.lock().unwrap().clear();
             let started = Instant::now();
             let result = match db.query(&namespace, &request, options.clone()).await {
                 Ok(result) => result,
@@ -3291,6 +3321,22 @@ async fn profile_window_in_run() {
                 }
             };
             peak = crate::db::PEAK_DECODE_BYTES.load(Ordering::Relaxed) >> 10;
+            let total = ms(started.elapsed());
+            let spans = std::mem::take(&mut *GET_SPANS.lock().unwrap());
+            if std::env::var("PROFILE_CHAIN").is_ok() {
+                let shape = waves(&spans);
+                println!(
+                    "  {name}: {total:.0}ms, reads {} waves {} busy {:.0}ms peak {}; dependent chain:",
+                    shape.reads, shape.waves, shape.busy_ms, shape.peak
+                );
+                for (start, end, key) in critical_chain(&spans) {
+                    println!(
+                        "    {:>6.0} - {:>6.0}ms  {key}",
+                        ms(start - started),
+                        ms(end - started)
+                    );
+                }
+            }
             let cold = (
                 ms(started.elapsed()),
                 gets.load(Ordering::Relaxed),
