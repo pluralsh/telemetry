@@ -122,6 +122,8 @@ pub(in crate::db) struct EnumerationStats {
     pub(in crate::db) segments: usize,
     /// Segments scanned.
     pub(in crate::db) scanned: usize,
+    /// Scans: slices read and charged one after another.
+    pub(in crate::db) scans: usize,
     /// Most parts held at once.
     pub(in crate::db) held_peak: usize,
     /// Most budget bytes held at once.
@@ -313,7 +315,7 @@ impl<'a> Enumeration<'a> {
         let mut taken = Vec::new();
         while taken.len() < wanted {
             if self.full && self.bound.is_some() {
-                self.slice = usize::MAX;
+                // Still in slices, each charged before the next is read.
                 self.scan().await?;
                 continue;
             }
@@ -402,21 +404,23 @@ impl<'a> Enumeration<'a> {
             },
         ))
         .await?;
+        self.stats.scans += 1;
+        let mut segments = 0;
+        let mut bytes = 0;
         for ((shard, found), upto) in found.into_iter().enumerate().zip(upto) {
+            segments += upto - self.shards[shard].next;
             self.stats.scanned += upto - self.shards[shard].next;
             self.shards[shard].next = upto;
-            self.insert(shard, found).await?;
+            bytes += self.insert(shard, found).await?;
         }
         self.bound = self.next_bound();
-        self.slice = self
-            .slice
-            .saturating_mul(2)
-            .min(SEGMENT_SCAN_CONCURRENCY * 8 * self.shards.len().max(1));
+        self.slice = next_slice(self.slice, self.shards.len(), segments, bytes);
         Ok(())
     }
 
     /// Adds what a scan of `shard` found, charging it to the shard's budget.
-    async fn insert(&mut self, shard: usize, found: Vec<(Seen, bool)>) -> Result<()> {
+    /// Returns the bytes charged.
+    async fn insert(&mut self, shard: usize, found: Vec<(Seen, bool)>) -> Result<usize> {
         let mut bytes = 0;
         for (seen, confirmed) in found {
             let trace_id = seen.trace.trace_id;
@@ -460,7 +464,7 @@ impl<'a> Enumeration<'a> {
         self.stats.held_peak = self.stats.held_peak.max(self.held);
         let charged = self.shards.iter().map(|scan| scan.charge.bytes).sum();
         self.stats.bytes_peak = self.stats.bytes_peak.max(charged);
-        Ok(())
+        Ok(bytes)
     }
 
     /// Resolves unresolved candidates in order, as many as `wanted` groups
@@ -623,6 +627,24 @@ impl<'a> Enumeration<'a> {
     }
 }
 
+/// Candidate bytes one slice's scan may read before they are charged: a
+/// slice is read whole, then charged, so this bounds how far a listing can
+/// run past its budget.
+const SLICE_BYTES: usize = CANDIDATE_BUDGET_BYTES / 8;
+
+/// The segments the next scan takes, after one that took `segments` and
+/// charged `bytes`: twice as many, up to 64 per shard, and no more than
+/// the segments seen so far suggest fit [`SLICE_BYTES`], at least one.
+fn next_slice(slice: usize, shards: usize, segments: usize, bytes: usize) -> usize {
+    let widest = SEGMENT_SCAN_CONCURRENCY * 8 * shards.max(1);
+    let doubled = slice.saturating_mul(2).min(widest);
+    if segments == 0 || bytes == 0 {
+        return doubled;
+    }
+    let per_segment = bytes.div_ceil(segments);
+    doubled.min((SLICE_BYTES / per_segment).max(1))
+}
+
 impl Drop for Enumeration<'_> {
     fn drop(&mut self) {
         let outcome = if self.stats.full {
@@ -637,5 +659,24 @@ impl Drop for Enumeration<'_> {
             .increment(self.stats.scanned as u64);
         ::metrics::counter!("traces_candidate_segments_total", "read" => "skipped")
             .increment((self.stats.segments - self.stats.scanned) as u64);
+    }
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::*;
+
+    #[test]
+    fn slices_double_up_to_the_widest_and_shrink_to_fit_their_bytes() {
+        let widest = SEGMENT_SCAN_CONCURRENCY * 8 * 2;
+        // Nothing charged yet: double, up to 64 segments a shard.
+        assert_eq!(next_slice(16, 2, 0, 0), 32);
+        assert_eq!(next_slice(widest, 2, widest, 0), widest);
+        // Cheap segments keep doubling.
+        assert_eq!(next_slice(16, 2, 16, 16 << 10), 32);
+        // Costly ones take as many as fit a slice's bytes.
+        assert_eq!(next_slice(16, 2, 16, 16 * (SLICE_BYTES / 4)), 4);
+        // One too costly alone is still scanned, one at a time.
+        assert_eq!(next_slice(16, 2, 1, SLICE_BYTES * 3), 1);
     }
 }

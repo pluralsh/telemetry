@@ -537,6 +537,38 @@ async fn listing_beyond_the_candidate_budget_fails_with_read_backpressure() {
     db.close().await.unwrap();
 }
 
+/// A listing made to scan everything before settling anything, as while a
+/// rollup is pending, still reads and charges the range a slice at a time
+/// rather than all at once, and lists what the whole listing does.
+#[tokio::test]
+async fn a_full_listing_reads_and_charges_its_range_in_slices() {
+    let segment = Duration::from_secs(10);
+    let db = TraceDb::open(config(segment, ReadCacheConfig::default()))
+        .await
+        .unwrap();
+    // A trace in each of forty segments.
+    let batch = (0..40u8)
+        .map(|trace| part(trace + 1, 0, u64::from(trace) * 10 * SECOND, "v", 1))
+        .collect::<Vec<_>>();
+    db.write(&namespace(), vec![TraceBatch::new(batch)])
+        .await
+        .unwrap();
+    let range = (0, 400 * SECOND);
+    let whole =
+        query::listed_candidates(&[&db], &namespace(), range, "{}", QueryOptions::default())
+            .await
+            .unwrap();
+    let (groups, first, last) =
+        query::enumerated_candidates(&[&db], &namespace(), range, "{}", (5, true))
+            .await
+            .unwrap();
+    assert_eq!(groups, whole);
+    assert!(first.full);
+    assert_eq!(last.scanned, 40);
+    assert!(last.scans > 1, "the range was read in one scan: {last:?}");
+    db.close().await.unwrap();
+}
+
 /// A day of traces in hourly segments, a fifth continued by a later flush
 /// in another hour.
 async fn write_day(db: &TraceDb, seed: u64) {

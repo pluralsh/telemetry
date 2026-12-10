@@ -320,7 +320,8 @@ shard; readers merge the partial traces.
 TraceQL search evaluates candidates in result order `(start, trace ID)`
 until its limit, so it lists them as it goes rather than all at once. It
 scans the segments of every local shard together in ascending start order,
-a few at a time (doubling up to 64 per shard). A page is always written to
+a few at a time (doubling up to 64 per shard, but no more than the
+segments scanned so far suggest hold 32 MiB of candidates). A page is always written to
 the segment of its flush's earliest span for the trace, or to a rollup
 segment starting before that one, so no trace on a page starts before its
 segment: once every segment starting before `B` is scanned, any part not
@@ -334,10 +335,11 @@ before every unsettled one. A candidate with pages further on keeps the
 scan going, and once every segment is scanned all are settled without
 heads, so the worst case is the whole listing. While a rollup is pending,
 a head can name a copy whose source page is still read, so the whole
-range is scanned before anything is settled.
+range is scanned before anything is settled, still slice by slice.
 
 The candidates a listing holds are charged, per storage shard, to a 256 MiB
-budget shared by concurrent searches. A listing that cannot reserve more
+budget shared by concurrent searches, each slice's as soon as it is read, so
+a listing holds at most one slice beyond what it has charged. A listing that cannot reserve more
 within a second fails with a `reads are at capacity` error (HTTP 429, gRPC
 unavailable), distinct from the writer's capacity error.
 `traces_candidate_listings_total{outcome}` counts listings that stopped

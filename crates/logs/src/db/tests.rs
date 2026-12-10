@@ -5068,7 +5068,9 @@ mod block_index {
         found
     }
 
-    /// Replaces every one of `entries` with `replace` of its index.
+    /// Replaces every one of `entries` with `replace` of its index, and drops
+    /// the decoded indexes cached from before, so later reads decode the
+    /// replacements.
     async fn replace_indexes(
         db: &LogDb,
         entries: &[(Bytes, BlockIndex)],
@@ -5080,6 +5082,7 @@ mod block_index {
             .map(|(key, index)| RecordOp::put_with_ttl(key.clone(), replace(index), Ttl::NoExpiry))
             .collect();
         db.writer.clone().unwrap().apply(ops).await.unwrap();
+        db.blocks.clear_indexes();
     }
 
     /// An index that does not describe its run, or cannot be read, is not

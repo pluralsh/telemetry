@@ -16,8 +16,9 @@ use common::storage::ReadHints;
 
 use super::*;
 use crate::codec::{
-    KEY_SCOPE, block_index_key, block_index_prefix, decode_block_index_key, decode_directory_key,
-    decode_object, directory_key, directory_prefix, encode_block_bounds,
+    BlockBound, KEY_SCOPE, ObjectRef, StoredObject, block_index_key, block_index_prefix,
+    decode_block_index_key, decode_directory_key, decode_object, directory_key, directory_prefix,
+    encode_block_bounds,
 };
 use crate::object::{Block, ReadNeeds, block_index_of, read_blocks};
 
@@ -26,6 +27,11 @@ use crate::object::{Block, ReadNeeds, block_index_of, read_blocks};
 const OBJECTS_PER_PASS: usize = 64;
 /// Index records per storage write.
 const INDEX_WRITE_BATCH: usize = 64;
+/// Most blocks of one object read and summarized at once.
+const BOUND_BATCH_BLOCKS: u32 = 64;
+/// Most decode budget one batch is charged, short of a single block that
+/// needs more.
+const BOUND_BATCH_BYTES: u64 = 8 << 20;
 
 impl LogDb {
     /// Indexes the objects of segments that have long runs and no block
@@ -125,20 +131,9 @@ impl LogDb {
         let mut ops = Vec::new();
         let mut indexed = 0;
         for (object, stored) in needed.into_iter().take(limit) {
-            let blocks = read_blocks(
-                self.storage.as_ref(),
-                namespace,
-                segment,
-                object,
-                0..stored.blocks(),
-                ReadNeeds { lines: false },
-                ReadHints::default(),
-            )
-            .await?;
-            let bounds = blocks
-                .iter()
-                .map(Block::bound)
-                .collect::<Result<Vec<_>>>()?;
+            let bounds = self
+                .object_bounds(namespace, segment, object, &stored)
+                .await?;
             let index = block_index_of(&stored, &bounds)?;
             // A merge may have replaced the object since it was listed;
             // its records are gone or going, so an index would only linger.
@@ -175,5 +170,93 @@ impl LogDb {
                 .insert((namespace.clone(), segment));
         }
         Ok(indexed)
+    }
+
+    /// The bounds of every block of `object`, read and summarized a batch at
+    /// a time: each batch holds the decode budget for its block headers, as
+    /// a read of them would, and is summarized off the async workers.
+    async fn object_bounds(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        object: ObjectRef,
+        stored: &StoredObject,
+    ) -> Result<Vec<BlockBound>> {
+        let costs = header_costs(stored);
+        let mut bounds = Vec::with_capacity(costs.len());
+        for batch in bound_batches(&costs) {
+            let charge = costs[batch.start as usize..batch.end as usize]
+                .iter()
+                .sum::<u64>();
+            let _permit = self.memory.decode(charge).await?;
+            let blocks = read_blocks(
+                self.storage.as_ref(),
+                namespace,
+                segment,
+                object,
+                batch,
+                ReadNeeds { lines: false },
+                ReadHints::default(),
+            )
+            .await?;
+            let summarized = tokio::task::spawn_blocking(move || {
+                blocks.iter().map(Block::bound).collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|error| Error::Invalid(format!("block index task failed: {error}")))??;
+            bounds.extend(summarized);
+        }
+        Ok(bounds)
+    }
+}
+
+/// What decoding each block's header costs, as reads charge it: twice its
+/// share of its run's encoded bytes.
+fn header_costs(stored: &StoredObject) -> Vec<u64> {
+    stored
+        .runs
+        .iter()
+        .flat_map(|run| {
+            let each = u64::from(run.bytes).saturating_mul(2) / u64::from(run.blocks.max(1));
+            std::iter::repeat_n(each.max(1), run.blocks as usize)
+        })
+        .collect()
+}
+
+/// Consecutive block ranges covering `costs`, each of at most
+/// [`BOUND_BATCH_BLOCKS`] blocks and [`BOUND_BATCH_BYTES`], or one block.
+fn bound_batches(costs: &[u64]) -> Vec<std::ops::Range<u32>> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    while start < costs.len() {
+        let mut end = start + 1;
+        let mut charge = costs[start];
+        while end < costs.len()
+            && end - start < BOUND_BATCH_BLOCKS as usize
+            && charge.saturating_add(costs[end]) <= BOUND_BATCH_BYTES
+        {
+            charge += costs[end];
+            end += 1;
+        }
+        batches.push(start as u32..end as u32);
+        start = end;
+    }
+    batches
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn bound_batches_cover_every_block_within_both_bounds() {
+        // Many cheap blocks split by count.
+        let cheap = vec![1u64; 150];
+        assert_eq!(bound_batches(&cheap), vec![0..64, 64..128, 128..150]);
+        // Costly ones by bytes, and one too large alone still gets a batch.
+        let mib = 1u64 << 20;
+        let costly = [3 * mib, 3 * mib, 3 * mib, 20 * mib, mib];
+        assert_eq!(bound_batches(&costly), vec![0..2, 2..3, 3..4, 4..5]);
+        assert!(bound_batches(&[]).is_empty());
     }
 }

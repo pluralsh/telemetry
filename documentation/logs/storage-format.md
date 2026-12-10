@@ -372,7 +372,9 @@ requirement, so nothing about them changes: reads of them are unchanged, and
 a writer's block index pass (every `summary_interval_seconds`, newest segment
 first, up to 64 objects a pass, noted by `logs_block_indexes_backfilled_total`
 and `logs_block_index_passes_total`) reads the block meta of each such object
-once and writes its index. `logs_block_index_lookups_total` counts, by
+once and writes its index. It reads an object's blocks in batches of at most
+64 blocks or 8 MiB of the decode budget, each charged to the budget as a read
+of them is, and summarizes them off the async workers. `logs_block_index_lookups_total` counts, by
 `result` (`used`, `counted`, `missing`, `mismatch`, `unreadable`), the runs
 that reads planned with an index or without. The record type is new and the
 key and extractor versions are unchanged: an older server never scans the type
