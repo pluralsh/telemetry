@@ -92,6 +92,13 @@ impl CandidateCharge {
         self.cover(self.bytes.saturating_add(bytes)).await
     }
 
+    /// Stops charging `bytes` charged before, as when what a scan read is
+    /// replaced by what the listing keeps of it; [`Self::settle`] gives the
+    /// permits back.
+    fn release(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+
     /// Gives back what was reserved beyond the bytes charged.
     fn settle(&mut self) {
         let needed = self.bytes.div_ceil(CANDIDATE_BUDGET_UNIT);
@@ -143,6 +150,39 @@ impl CandidateCharge {
     }
 }
 
+/// What candidates cost while a scan reads them, before a listing holds
+/// them: each found entry, as the scan collects it.
+pub(in crate::db) const READ_SEEN_BYTES: usize = std::mem::size_of::<(Seen, bool)>();
+
+/// A shard's [`CandidateCharge`], shared with the scan reading its
+/// segments, which charges candidates page by page as it decodes them, so a
+/// listing never holds more than one page of candidates it has not charged.
+pub(in crate::db) struct ReadMeter(tokio::sync::Mutex<CandidateCharge>);
+
+impl ReadMeter {
+    pub(in crate::db) fn new(budget: &CandidateBudget) -> Self {
+        Self(tokio::sync::Mutex::new(CandidateCharge::new(budget)))
+    }
+
+    /// Charges `bytes` of candidates a scan has read, drawing on what was
+    /// reserved for it first.
+    pub(in crate::db) async fn charge(&self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.0.lock().await.add(bytes).await
+    }
+
+    /// Stops charging `bytes` the scan no longer holds.
+    pub(in crate::db) async fn release(&self, bytes: usize) {
+        self.0.lock().await.release(bytes);
+    }
+
+    fn get_mut(&mut self) -> &mut CandidateCharge {
+        self.0.get_mut()
+    }
+}
+
 /// What a listing did, for tests and profiles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::db) struct EnumerationStats {
@@ -181,7 +221,7 @@ struct ShardScan<'a> {
     seen: HashMap<TraceId, Vec<Seen>>,
     /// Candidates some page confirmed: every clause posts them there.
     confirmed: HashSet<TraceId>,
-    charge: CandidateCharge,
+    charge: ReadMeter,
 }
 
 impl ShardScan<'_> {
@@ -296,7 +336,7 @@ impl<'a> Enumeration<'a> {
                 driving,
                 seen: HashMap::new(),
                 confirmed: HashSet::new(),
-                charge: CandidateCharge::new(&database.candidate_budget),
+                charge: ReadMeter::new(&database.candidate_budget),
             });
         }
         let segments = scans.iter().map(|scan| scan.segments.len()).sum();
@@ -417,6 +457,7 @@ impl<'a> Enumeration<'a> {
             let segments = upto - scan.next;
             if segments > 0 {
                 scan.charge
+                    .get_mut()
                     .reserve(segments.saturating_mul(self.segment_bytes))
                     .await?;
             }
@@ -441,20 +482,25 @@ impl<'a> Enumeration<'a> {
                         range,
                         (clauses, scan.driving),
                         now,
+                        Some(&scan.charge),
                     )
                     .await
             },
         ))
         .await?;
         self.stats.scans += 1;
+        self.note_charged();
         let mut segments = 0;
         let mut bytes = 0;
         for ((shard, found), upto) in found.into_iter().enumerate().zip(upto) {
             segments += upto - self.shards[shard].next;
             self.stats.scanned += upto - self.shards[shard].next;
             self.shards[shard].next = upto;
+            // What the scan charged as it read is replaced by what is kept.
+            let read = found.len().saturating_mul(READ_SEEN_BYTES);
+            self.shards[shard].charge.get_mut().release(read);
             bytes += self.insert(shard, found).await?;
-            self.shards[shard].charge.settle();
+            self.shards[shard].charge.get_mut().settle();
         }
         self.bound = self.next_bound();
         if segments > 0 {
@@ -506,11 +552,19 @@ impl<'a> Enumeration<'a> {
                 }
             }
         }
-        self.shards[shard].charge.add(bytes).await?;
+        self.shards[shard].charge.get_mut().add(bytes).await?;
         self.stats.held_peak = self.stats.held_peak.max(self.held);
-        let charged = self.shards.iter().map(|scan| scan.charge.bytes).sum();
-        self.stats.bytes_peak = self.stats.bytes_peak.max(charged);
+        self.note_charged();
         Ok(bytes)
+    }
+
+    fn note_charged(&mut self) {
+        let charged = self
+            .shards
+            .iter_mut()
+            .map(|scan| scan.charge.get_mut().bytes)
+            .sum();
+        self.stats.bytes_peak = self.stats.bytes_peak.max(charged);
     }
 
     /// Resolves unresolved candidates in order, as many as `wanted` groups

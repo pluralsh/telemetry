@@ -17,6 +17,7 @@ mod profile;
 #[cfg(test)]
 pub(super) use enumerate::EnumerationStats;
 pub(super) use enumerate::{CANDIDATE_BUDGET_BYTES, CandidateBudget, Enumeration};
+use enumerate::{READ_SEEN_BYTES, ReadMeter};
 
 impl TraceDb {
     /// Returns all live continuations merged into one logical trace. Exact
@@ -235,6 +236,7 @@ impl TraceDb {
                         (start_ns, end_ns),
                         now,
                         None,
+                        None,
                     )
                 })
                 .buffered(SEGMENT_SCAN_CONCURRENCY)
@@ -271,6 +273,7 @@ impl TraceDb {
         range: (u64, u64),
         now: u64,
         filter: Option<&PageFilter>,
+        meter: Option<&ReadMeter>,
     ) -> Result<Vec<Seen>> {
         let mut found = Vec::new();
         let scans = filter.map_or_else(
@@ -300,13 +303,13 @@ impl TraceDb {
                 }
                 let page_metadata = decode_metadata(&record.value)?;
                 let every = 0..page_metadata.traces.len();
-                found.extend(page_candidates(
-                    (segment, sequence),
-                    &page_metadata,
-                    every,
-                    range,
-                    now,
-                )?);
+                let page = page_candidates((segment, sequence), &page_metadata, every, range, now)?;
+                if let Some(meter) = meter {
+                    meter
+                        .charge(page.len().saturating_mul(READ_SEEN_BYTES))
+                        .await?;
+                }
+                found.extend(page);
             }
         }
         Ok(found)
@@ -374,6 +377,7 @@ impl TraceDb {
         range: (u64, u64),
         (clauses, driving): (&[PushdownClause], Option<usize>),
         now: u64,
+        meter: Option<&ReadMeter>,
     ) -> Result<Vec<(Seen, bool)>> {
         let filters = stream::iter(segments.iter().copied())
             .map(|(segment, _)| async move {
@@ -398,6 +402,7 @@ impl TraceDb {
                             range,
                             now,
                             filters.get(&segment),
+                            meter,
                         )
                         .await?;
                     Ok::<_, Error>(seen.into_iter().map(|seen| (seen, true)))
@@ -422,14 +427,24 @@ impl TraceDb {
                 .min_by_key(|&clause| postings[clause].values().map(BTreeSet::len).sum::<usize>())
                 .unwrap_or(0)
         });
+        // The slice's postings are held while its candidates are resolved.
+        let posting_bytes = postings.iter().map(clause_postings_bytes).sum::<usize>();
+        if let Some(meter) = meter {
+            meter.charge(posting_bytes).await?;
+        }
         let mut driving = postings.swap_remove(driving);
         driving.retain(|(segment, sequence), _| {
             filters
                 .get(segment)
                 .is_none_or(|filter| filter.admits(*sequence))
         });
-        self.resolve_seen(namespace, driving, &postings, range, now)
-            .await
+        let found = self
+            .resolve_seen(namespace, driving, &postings, range, now, meter)
+            .await;
+        if let Some(meter) = meter {
+            meter.release(posting_bytes).await;
+        }
+        found
     }
 
     /// Which pages of `segment` its page-time index proves hold no trace
@@ -672,7 +687,7 @@ impl TraceDb {
         let mut candidates = Candidates::default();
         let mut confirmed = HashSet::new();
         for (seen, all) in self
-            .resolve_seen(namespace, driving, others, range, now)
+            .resolve_seen(namespace, driving, others, range, now, None)
             .await?
         {
             if all {
@@ -698,6 +713,7 @@ impl TraceDb {
         others: &[ClausePostings],
         (start_ns, end_ns): (u64, u64),
         now: u64,
+        meter: Option<&ReadMeter>,
     ) -> Result<Vec<(Seen, bool)>> {
         let mut runs = stream::iter(metadata_runs(driving))
             .map(|run| self.run_metadata(namespace, run))
@@ -706,7 +722,13 @@ impl TraceDb {
         while let Some(run) = runs.try_next().await? {
             for (page, metadata, indices) in run {
                 let indices = indices.into_iter().map(|index| index as usize);
-                for seen in page_candidates(page, &metadata, indices, (start_ns, end_ns), now)? {
+                let seen = page_candidates(page, &metadata, indices, (start_ns, end_ns), now)?;
+                if let Some(meter) = meter {
+                    meter
+                        .charge(seen.len().saturating_mul(READ_SEEN_BYTES))
+                        .await?;
+                }
+                for seen in seen {
                     let index = seen.locator.trace_index;
                     let all = others.iter().all(|clause| {
                         clause
@@ -1692,6 +1714,15 @@ struct Candidates {
 /// alternatives.
 type ClausePostings = BTreeMap<PageRef, BTreeSet<u32>>;
 
+/// What one clause's postings hold: an entry per page and four bytes per
+/// trace index posted there.
+fn clause_postings_bytes(postings: &ClausePostings) -> usize {
+    postings
+        .values()
+        .map(|indices| 64 + indices.len().saturating_mul(4))
+        .sum()
+}
+
 /// Splits posted pages, in key order, into runs within one segment whose
 /// wanted pages are at most [`METADATA_SCAN_MAX_GAP`] apart.
 fn metadata_runs(postings: ClausePostings) -> Vec<Vec<(PageRef, BTreeSet<u32>)>> {
@@ -2664,6 +2695,41 @@ pub(super) async fn listed_candidates(
 ) -> Result<Vec<CandidateGroup>> {
     let prepared = PreparedTraceQl::new(source, &options)?;
     prepared.candidates(shards, namespace, range).await
+}
+
+/// One metered scan of `segments` for `source`, as a listing makes, against
+/// a candidate budget of `budget` bytes of which `held` are already charged:
+/// the candidates it found.
+#[cfg(test)]
+pub(super) async fn metered_scan(
+    db: &TraceDb,
+    namespace: &Namespace,
+    segments: &[SegmentId],
+    range: (u64, u64),
+    source: &str,
+    (budget, held): (usize, usize),
+) -> Result<usize> {
+    let prepared = PreparedTraceQl::new(source, &QueryOptions::default())?;
+    let budget = CandidateBudget::new(budget);
+    let meter = ReadMeter::new(&budget);
+    meter.charge(held).await?;
+    let segments = if prepared.plan.pushdown.is_empty() {
+        segments.iter().map(|&segment| (segment, 0)).collect()
+    } else {
+        db.written_segments(namespace, segments.iter().copied())
+            .await?
+    };
+    let found = db
+        .scan_segments(
+            namespace,
+            &segments,
+            range,
+            (&prepared.plan.pushdown, Some(0)),
+            prepared.now,
+            Some(&meter),
+        )
+        .await?;
+    Ok(found.len())
 }
 
 /// What [`execute_traceql`] lists for `source`, taken `chunk` groups at a

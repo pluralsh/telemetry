@@ -575,6 +575,63 @@ async fn a_listing_without_room_is_refused_before_it_reads() {
     db.close().await.unwrap();
 }
 
+/// Candidates are charged page by page as a scan reads them: a scan whose
+/// candidates outgrow what it reserved and the budget's room is refused
+/// partway through its segment, not after reading all of it.
+#[tokio::test]
+async fn a_scan_is_refused_as_it_outgrows_the_budget_not_after() {
+    let segment = Duration::from_secs(10);
+    let mut db = TraceDb::open(config(segment, no_read_cache()))
+        .await
+        .unwrap();
+    // Forty pages of six traces in one segment, one page per flush.
+    for page in 0..40u8 {
+        let batch = (0..6u8)
+            .map(|offset| {
+                let trace = page * 6 + offset + 1;
+                part(trace, 0, u64::from(trace) * SECOND / 32, "v", 1)
+            })
+            .collect::<Vec<_>>();
+        db.write(&namespace(), vec![TraceBatch::new(batch)])
+            .await
+            .unwrap();
+    }
+    let first = segment_for(0, 10 * SECOND);
+    let window = (0, 9 * SECOND);
+    let reads = count_reads(&mut db, first);
+    for query in ["{}", r#"{ span.k = "v" }"#] {
+        // With room, the scan finds all of them.
+        let found = query::metered_scan(&db, &namespace(), &[first], window, query, (1 << 30, 0))
+            .await
+            .unwrap();
+        assert_eq!(found, 240, "{query}");
+        let whole = take_reads(&reads)[METADATA];
+        assert!(whole >= 40, "{query}: {whole}");
+        // With the budget's one unit all but full, it gives way early.
+        let unit = 64 << 10;
+        let error = query::metered_scan(
+            &db,
+            &namespace(),
+            &[first],
+            window,
+            query,
+            (unit, unit - 2_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::ReadBackpressure),
+            "{query} {error:?}"
+        );
+        let read = take_reads(&reads)[METADATA];
+        assert!(
+            read * 2 < whole,
+            "{query}: {read} metadata reads before refusal, {whole} for the whole segment"
+        );
+    }
+    db.close().await.unwrap();
+}
+
 /// A listing made to scan everything before settling anything, as while a
 /// rollup is pending, still reads and charges the range a slice at a time
 /// rather than all at once, and lists what the whole listing does.

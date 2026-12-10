@@ -340,8 +340,12 @@ range is scanned before anything is settled, still slice by slice.
 The candidates a listing holds are charged, per storage shard, to a 256 MiB
 budget shared by concurrent searches. Before it reads a slice, a listing
 reserves what the slice is expected to hold (64 KiB a segment at first, then
-the most any segment scanned has held), and afterwards settles the
-reservation to what it found, charging any excess and giving back the rest. A listing that cannot reserve more
+the most any segment scanned has held). While it reads, it charges the
+candidates of each page of metadata as it decodes them, and the postings it
+gathered for the slice, drawing on that reservation first, so it never
+holds more than one page of candidates it has not charged. Once the slice
+is read, the charge is settled to the candidates kept and the rest given
+back. A listing that cannot reserve more
 within a second fails with a `reads are at capacity` error (HTTP 429, gRPC
 unavailable), distinct from the writer's capacity error.
 `traces_candidate_listings_total{outcome}` counts listings that stopped
