@@ -277,7 +277,8 @@ impl<'a> ScanPlan<'a> {
             streams: stream_filter(query)?
                 .with_line_keep(Pipelines::new(query, request)?.line_keep().map(Arc::new))
                 .with_labels(labels)
-                .with_summaries(lineless.as_ref()),
+                .with_summaries(lineless.as_ref())
+                .with_limit(Some(options.limit)),
             indexed_terms: indexed_match_terms(query),
             lineless,
             limit: options.limit,

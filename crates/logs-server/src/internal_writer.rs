@@ -187,6 +187,7 @@ fn logs_status(error: plural_logs::Error) -> Status {
     match error {
         plural_logs::Error::Invalid(_) => Status::invalid_argument(error.to_string()),
         plural_logs::Error::Backpressure
+        | plural_logs::Error::ReadBackpressure
         | plural_logs::Error::Unavailable(_)
         | plural_logs::Error::Storage(_)
         | plural_logs::Error::Shard(_) => Status::unavailable(error.to_string()),

@@ -599,6 +599,16 @@ impl ShardedLogs {
         Ok(summarized)
     }
 
+    /// Indexes the blocks of objects written before block indexes in every
+    /// shard opened for writing; see [`LogDb::index_blocks`].
+    pub async fn index_blocks(&self) -> Result<usize> {
+        let mut indexed = 0;
+        for database in self.shards.databases().await {
+            indexed += database.index_blocks().await?;
+        }
+        Ok(indexed)
+    }
+
     /// Closes every shard, then the cache they share.
     pub async fn close(&self) -> Result<()> {
         let closed = self.shards.close_all().await;

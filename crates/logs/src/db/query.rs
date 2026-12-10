@@ -11,7 +11,8 @@ use common::storage::ReadHints;
 
 use super::*;
 use crate::codec::{
-    SegmentSummary, StoredRun, StreamSummary, SummaryBucket, decode_object, decode_period_summary,
+    BlockBound, BlockIndex, SegmentSummary, StoredRun, StreamSummary, SummaryBucket,
+    block_index_key, decode_block_bounds_for, decode_object, decode_period_summary,
     decode_rollup_forward_key, decode_run, decode_run_key, decode_segment_summary,
     decode_stream_summary, decode_stream_summary_key, directory_key, period_stream_summary_key,
     period_stream_summary_prefix, period_summary_key, posting_name_prefix, segment_run_prefix,
@@ -665,6 +666,374 @@ impl LogDb {
         Ok(segments)
     }
 
+    /// The block index of `object`, of the runs of `streams` only, ascending,
+    /// `None` for an object without one: written before they were, and not
+    /// yet backfilled. An index that cannot be decoded is as good as none.
+    ///
+    /// What it decodes, `blocks` bounds of `size_of::<BlockBound>()` bytes, is
+    /// held in the process's decode budget, and returned as a permit the
+    /// caller holds while it plans with it. A read that cannot have the room
+    /// within [`INDEX_BUDGET_WAIT`] does without the index and reads its runs
+    /// whole, rather than wait on reads that may be waiting on it. The
+    /// stored index is cached, within the block cache's bytes, so that a
+    /// read of an object read before need not fetch it again.
+    pub(super) async fn block_index(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        object: ObjectRef,
+        streams: &[StreamId],
+        blocks: u64,
+    ) -> Result<Option<(BlockIndex, BudgetPermit)>> {
+        let decoded = blocks.saturating_mul(std::mem::size_of::<BlockBound>() as u64);
+        let permit = match tokio::time::timeout(INDEX_BUDGET_WAIT, self.memory.decode(decoded))
+            .await
+        {
+            Ok(permit) => permit?,
+            Err(_) => {
+                ::metrics::counter!("logs_block_index_lookups_total", "result" => "unaffordable")
+                    .increment(1);
+                return Ok(None);
+            }
+        };
+        let stored = match self
+            .blocks
+            .get_index(self.database_id, namespace, segment, object)
+        {
+            Some(stored) => stored,
+            None => {
+                let Some(record) = self
+                    .reads()
+                    .get(block_index_key(namespace, segment, object))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                self.blocks.insert_index(
+                    self.database_id,
+                    namespace,
+                    segment,
+                    object,
+                    &record.value,
+                );
+                record.value
+            }
+        };
+        match decode_block_bounds_for(&stored, Some(streams)) {
+            Ok(index) => Ok(Some((index, permit))),
+            Err(error) => {
+                tracing::warn!(%namespace, %segment, %error, "Logs block index is unreadable");
+                ::metrics::counter!("logs_block_index_lookups_total", "result" => "unreadable")
+                    .increment(1);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Adds to `batches` the samples of the isolated runs of `units` that
+    /// their objects' block indexes count: blocks no evaluation window
+    /// splits, whose rows all fall in one window, counted from the index when
+    /// the read needs no structured metadata, or only `detected_level` and
+    /// every row of the block has a level that is counted. Returns the units
+    /// of the blocks left to read, which are every block of a run with no
+    /// usable index, as before, each with whether it is charged a page: the
+    /// first of those of one object is, as the limit counts objects read.
+    #[allow(clippy::too_many_arguments)]
+    async fn count_from_indexes<S: SampleSink>(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        units: Vec<ReadUnit>,
+        range: (i64, i64),
+        read: &SampleRead,
+        isolated: &HashSet<(StreamId, u64)>,
+        with_metadata: &HashMap<StreamId, FieldSelection>,
+        batches: &mut S,
+    ) -> Result<Vec<(ReadUnit, bool)>> {
+        let counting = |run: &UnitRun| -> Option<bool> {
+            if !isolated.contains(&(run.stream_id, run.object_id)) {
+                return None;
+            }
+            match with_metadata.get(&run.stream_id) {
+                None | Some(FieldSelection::None) => Some(false),
+                Some(FieldSelection::Only(fields))
+                    if fields.len() == 1 && fields[0] == crate::level::DETECTED_LEVEL =>
+                {
+                    Some(true)
+                }
+                _ => None,
+            }
+        };
+        let fetched = futures::stream::iter(units)
+            .map(|unit| async move {
+                if !unit
+                    .runs
+                    .iter()
+                    .any(|run| counting(run).is_some() && run.run.blocks >= COUNT_MIN_BLOCKS)
+                {
+                    return Ok::<_, Error>((unit, None, None));
+                }
+                let streams = unit_streams(&unit);
+                let blocks = unit.runs.iter().map(|run| u64::from(run.run.blocks)).sum();
+                let found = self
+                    .block_index(namespace, segment, unit.object, &streams, blocks)
+                    .await?;
+                Ok(match found {
+                    Some((index, permit)) => (unit, Some(index), Some(permit)),
+                    None => (unit, None, None),
+                })
+            })
+            .buffered(INDEX_FETCH_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        // The decode budget stays held for what the indexes decoded to until
+        // the units are planned from them.
+        let (fetched, _held): (Vec<_>, Vec<_>) = fetched
+            .into_iter()
+            .map(|(unit, index, permit)| ((unit, index), permit))
+            .unzip();
+        let mut remaining = Vec::new();
+        for (mut unit, index) in fetched {
+            let mut left = Vec::new();
+            let mut counted = false;
+            for run in std::mem::take(&mut unit.runs) {
+                let bounds = counting(&run).and_then(|levels| {
+                    index
+                        .as_ref()
+                        .and_then(|index| index.run(run.stream_id))
+                        .filter(|bounds| bounds_match(bounds, &run.run))
+                        .map(|bounds| (levels, bounds))
+                });
+                let Some((levels, bounds)) = bounds else {
+                    left.push(run);
+                    continue;
+                };
+                ::metrics::counter!("logs_block_index_lookups_total", "result" => "counted")
+                    .increment(1);
+                counted = true;
+                let mut fetch = vec![false; bounds.len()];
+                for (index, bound) in bounds.iter().enumerate() {
+                    if bound.max_timestamp_ns < range.0 || bound.min_timestamp_ns > range.1 {
+                        continue;
+                    }
+                    if read.splits(bound.min_timestamp_ns, bound.max_timestamp_ns) {
+                        fetch[index] = true;
+                    } else if !levels {
+                        batches.sample(
+                            run.stream_id,
+                            &run.labels,
+                            bound.min_timestamp_ns,
+                            (bound.rows, bound.line_bytes.into()),
+                            &crate::Fields::default(),
+                        );
+                    } else if bound.levels_counted() {
+                        for (code, rows) in bound.levels.iter().enumerate() {
+                            if *rows == 0 {
+                                continue;
+                            }
+                            let fields = match code.checked_sub(1) {
+                                None => crate::Fields::default(),
+                                Some(level) => crate::Fields::new(vec![crate::model::Field::new(
+                                    crate::level::DETECTED_LEVEL,
+                                    crate::level::LEVELS[level],
+                                )])?,
+                            };
+                            batches.sample(
+                                run.stream_id,
+                                &run.labels,
+                                bound.min_timestamp_ns,
+                                (*rows, bound.level_bytes[code].into()),
+                                &fields,
+                            );
+                        }
+                    } else {
+                        fetch[index] = true;
+                    }
+                }
+                if fetch.iter().any(|fetch| *fetch) {
+                    for part in slice_run(
+                        unit.object,
+                        &run,
+                        bounds,
+                        (i64::MIN, i64::MAX),
+                        None,
+                        Some(&fetch),
+                        Slicing::Exact,
+                        None,
+                        false,
+                    ) {
+                        left.extend(part.runs);
+                    }
+                }
+            }
+            if !counted {
+                // Nothing of it counted from an index: read as it was
+                // planned.
+                unit.runs = left;
+                remaining.push((unit, true));
+                continue;
+            }
+            let pieces = coalesce_runs(unit.object, left, false, COALESCE_GAP_BLOCKS);
+            remaining.extend(
+                pieces
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, piece)| (piece, index == 0)),
+            );
+        }
+        Ok(remaining)
+    }
+
+    /// `units` of `segment` with their runs cut down to the blocks a read of
+    /// `window` wants, by the block indexes of their objects, in scan order of
+    /// their bounds. A run with no usable index, those of objects written
+    /// before indexes, is read whole, as it is without this. `candidates`
+    /// name the rows of a run a read wants, when it knows them from the
+    /// full-text index; a run it names none of is read for every row.
+    #[allow(clippy::too_many_arguments)]
+    async fn index_units(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        units: Vec<ReadUnit>,
+        window: (i64, i64),
+        reverse: bool,
+        candidates: Option<&Candidates>,
+        limit: Option<usize>,
+        slicing: Slicing,
+    ) -> Result<Vec<ReadUnit>> {
+        let fetched = futures::stream::iter(units)
+            .map(|unit| async move {
+                if !unit
+                    .runs
+                    .iter()
+                    .any(|run| run.run.blocks >= INDEX_MIN_BLOCKS)
+                {
+                    return Ok::<_, Error>((unit, None, None));
+                }
+                let streams = unit_streams(&unit);
+                let blocks = unit.runs.iter().map(|run| u64::from(run.run.blocks)).sum();
+                let found = self
+                    .block_index(namespace, segment, unit.object, &streams, blocks)
+                    .await?;
+                Ok(match found {
+                    Some((index, permit)) => (unit, Some(index), Some(permit)),
+                    None => (unit, None, None),
+                })
+            })
+            .buffered(INDEX_FETCH_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        // The decode budget stays held for what the indexes decoded to until
+        // the units are planned from them.
+        let (fetched, _held): (Vec<_>, Vec<_>) = fetched
+            .into_iter()
+            .map(|(unit, index, permit)| ((unit, index), permit))
+            .unzip();
+        // A read for `limit` rows that keeps what it reads reads the blocks
+        // that reach the cutoff first, and nothing else unless they fall
+        // short, so those are read as few large units, and the rest, which
+        // it may not need at all, as small ones.
+        let cutoff = match (slicing, limit) {
+            (Slicing::Chunks, Some(limit)) if candidates.is_none() => {
+                let blocks = fetched
+                    .iter()
+                    .flat_map(|(unit, index)| {
+                        unit.runs.iter().flat_map(move |run| {
+                            let bounds = index
+                                .as_ref()
+                                .and_then(|index| index.run(run.stream_id))
+                                .filter(|bounds| bounds_match(bounds, &run.run));
+                            match bounds {
+                                Some(bounds) => bounds
+                                    .iter()
+                                    .map(|b| (b.min_timestamp_ns, b.max_timestamp_ns, b.rows))
+                                    .collect::<Vec<_>>(),
+                                None => vec![(
+                                    run.run.min_timestamp_ns,
+                                    run.run.max_timestamp_ns,
+                                    run.run.rows,
+                                )],
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                head_cutoff(blocks.into_iter(), window, limit, reverse)
+            }
+            _ => None,
+        };
+        let is_head = |unit: &ReadUnit| {
+            cutoff.is_some_and(|cutoff| {
+                if reverse {
+                    unit.bound >= cutoff
+                } else {
+                    unit.bound <= cutoff
+                }
+            })
+        };
+        let mut sliced = Vec::new();
+        for (unit, index) in fetched {
+            let (mut whole, mut parts) = (Vec::new(), Vec::new());
+            for run in unit.runs {
+                let bounds = index
+                    .as_ref()
+                    .and_then(|index| index.run(run.stream_id))
+                    .filter(|bounds| bounds_match(bounds, &run.run));
+                match bounds {
+                    Some(bounds) => {
+                        ::metrics::counter!("logs_block_index_lookups_total", "result" => "used")
+                            .increment(1);
+                        let rows = candidates
+                            .and_then(|candidates| candidates.get(&(run.stream_id, run.object_id)));
+                        let units = slice_run(
+                            unit.object,
+                            &run,
+                            bounds,
+                            window,
+                            rows,
+                            None,
+                            slicing,
+                            cutoff,
+                            reverse,
+                        );
+                        for part in units {
+                            // Spans of runs of one object that lie close
+                            // share a read, as whole runs do.
+                            if slicing == Slicing::Spans
+                                || (slicing == Slicing::Chunks && is_head(&part))
+                            {
+                                whole.extend(part.runs);
+                            } else {
+                                parts.push(part);
+                            }
+                        }
+                    }
+                    None => {
+                        if run.run.blocks >= INDEX_MIN_BLOCKS {
+                            let result = if index.is_some() {
+                                "mismatch"
+                            } else {
+                                "missing"
+                            };
+                            ::metrics::counter!("logs_block_index_lookups_total", "result" => result)
+                                .increment(1);
+                        }
+                        whole.push(run);
+                    }
+                }
+            }
+            parts.extend(coalesce_runs(
+                unit.object,
+                whole,
+                reverse,
+                COALESCE_GAP_BLOCKS,
+            ));
+            sliced.extend(parts);
+        }
+        sort_units(&mut sliced, reverse);
+        Ok(sliced)
+    }
+
     /// Reads every target page, charging each to `budget`. This is the
     /// storage primitive used by the query engine to put a hard bound on I/O.
     pub(crate) async fn read_bounded(
@@ -946,11 +1315,32 @@ impl LogDb {
             .narrow_to_candidates(namespace, segment, streams, line_terms)
             .await?;
         let units = plan_reads(&streams, reverse, COALESCE_GAP_BLOCKS);
+        // Only the blocks of a run that overlap the window, and hold a
+        // candidate row of a search, are read.
+        let units = self
+            .index_units(
+                namespace,
+                segment,
+                units,
+                (start_ns, end_ns),
+                reverse,
+                (*candidates).as_ref(),
+                None,
+                Slicing::Spans,
+            )
+            .await?;
         let bounds = units.iter().map(|unit| unit.bound).collect::<Vec<_>>();
+        // A page is charged for each object read, however many units the
+        // block index cut it into.
+        let paged = Arc::new(Mutex::new(BTreeSet::<ObjectRef>::new()));
         let mut decoded = futures::stream::iter(units)
-            .then(|unit| async move {
-                let bytes = unit.decode_bytes(true);
-                budget.admit(&self.memory, unit, bytes).await
+            .then(move |unit| {
+                let paged = Arc::clone(&paged);
+                async move {
+                    let bytes = unit.decode_bytes(true);
+                    let charge = paged.lock().await.insert(unit.object);
+                    budget.admit_with(&self.memory, unit, bytes, charge).await
+                }
             })
             // Boxed, or rustc's higher-ranked `Send` check of the query traits
             // rejects the chain.
@@ -1074,6 +1464,18 @@ impl LogDb {
                     .narrow_to_candidates(namespace, segment, streams, line_terms)
                     .await?;
                 let units = plan_reads(&streams, reverse, COALESCE_GAP_BLOCKS);
+                let units = self
+                    .index_units(
+                        namespace,
+                        segment,
+                        units,
+                        (start_ns, end_ns),
+                        reverse,
+                        (*candidates).as_ref(),
+                        filter.limit,
+                        Slicing::Chunks,
+                    )
+                    .await?;
                 let mut bounds = units
                     .iter()
                     .skip(1)
@@ -1107,12 +1509,19 @@ impl LogDb {
                 }
             }
         };
+        // A page is charged for each object of a segment read, however many
+        // units the block index cut it into.
+        let paged = Arc::new(Mutex::new(BTreeSet::<(SegmentId, ObjectRef)>::new()));
         let units = futures::stream::poll_fn(move |context| receiver.poll_recv(context))
             .map_ok(|units| futures::stream::iter(units.into_iter().map(Ok::<_, Error>)))
             .try_flatten()
-            .and_then(|unit: PipelinedUnit| async move {
-                let bytes = unit.unit.decode_bytes(true);
-                budget.admit(&self.memory, unit, bytes).await
+            .and_then(move |unit: PipelinedUnit| {
+                let paged = Arc::clone(&paged);
+                async move {
+                    let bytes = unit.unit.decode_bytes(true);
+                    let charge = paged.lock().await.insert((unit.segment, unit.unit.object));
+                    budget.admit_with(&self.memory, unit, bytes, charge).await
+                }
             })
             // Boxed, or rustc's higher-ranked `Send` check of the query traits
             // rejects the chain.
@@ -1250,7 +1659,7 @@ impl LogDb {
                 loaded.extend(futures::future::try_join_all(reads).await?);
             }
             for ((stream, _, _, run_scores), blocks) in runs.into_iter().zip(loaded) {
-                let matched = run_rows_where(&blocks, (start_ns, end_ns), |row_id| {
+                let matched = run_rows_where(&blocks, (start_ns, end_ns), 0, |row_id| {
                     run_scores.contains_key(&row_id)
                 })?;
                 // Stored postings are candidates, never authority.
@@ -2445,6 +2854,9 @@ struct UnitRun {
     fingerprint: StreamFingerprint,
     object_id: u64,
     run: StoredRun,
+    /// Rows of the run before this one's first block, when it is a part of
+    /// a run: row indexes in the run are `first_row` and up.
+    first_row: u32,
     /// See [`repeat_ranges`]; shared by the stream's runs in the read.
     repeats: Arc<[(i64, i64)]>,
 }
@@ -2482,6 +2894,17 @@ impl ReadUnit {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Bytes of decoding the units of the sample reads of the task are
+    /// charged, for the test that sets it.
+    pub(super) static SAMPLE_UNIT_BYTES: Arc<AtomicU64>;
+}
+
+/// Bytes [`PageBudget::admit`] has charged, for profiles.
+#[cfg(test)]
+pub(super) static ADMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 impl PageBudget {
     /// Charges `unit` a page and holds `bytes` of decoding for it. Reads
     /// that hand rows on in scan order call this in the stream feeding
@@ -2495,7 +2918,27 @@ impl PageBudget {
         unit: T,
         bytes: u64,
     ) -> Result<(T, DecodePermit)> {
-        self.take()?;
+        self.admit_with(memory, unit, bytes, true).await
+    }
+
+    /// [`Self::admit`], charging a page only when `charge`: a unit that is
+    /// one of several the block index cut an object's blocks into does not,
+    /// as the page limit counts objects read, not the pieces of them.
+    async fn admit_with<T>(
+        &self,
+        memory: &MemoryBudget,
+        unit: T,
+        bytes: u64,
+        charge: bool,
+    ) -> Result<(T, DecodePermit)> {
+        if charge {
+            self.take()?;
+        }
+        #[cfg(test)]
+        {
+            ADMITTED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            self.admitted.fetch_add(bytes, Ordering::Relaxed);
+        }
         let decoding = self.decode(memory, bytes).await?;
         Ok((unit, decoding))
     }
@@ -2534,6 +2977,54 @@ struct PipelinedUnit {
 /// scanned block costs far less than a separate read.
 const COALESCE_GAP_BLOCKS: u32 = 8;
 
+/// Read units of `runs` of one object, those separated by at most
+/// `max_gap_blocks` unselected blocks sharing one.
+fn coalesce_runs(
+    object: ObjectRef,
+    mut runs: Vec<UnitRun>,
+    reverse: bool,
+    max_gap_blocks: u32,
+) -> Vec<ReadUnit> {
+    let nearest = |run: &StoredRun| {
+        if reverse {
+            run.max_timestamp_ns
+        } else {
+            run.min_timestamp_ns
+        }
+    };
+    let mut units = Vec::new();
+    runs.sort_unstable_by_key(|run| run.run.first_block);
+    let mut current: Option<ReadUnit> = None;
+    for run in runs {
+        let first_block = run.run.first_block;
+        let end_block = first_block.saturating_add(run.run.blocks);
+        let bound = nearest(&run.run);
+        match &mut current {
+            Some(unit) if first_block.saturating_sub(unit.end_block) <= max_gap_blocks => {
+                unit.end_block = unit.end_block.max(end_block);
+                unit.bound = if reverse {
+                    unit.bound.max(bound)
+                } else {
+                    unit.bound.min(bound)
+                };
+                unit.runs.push(run);
+            }
+            _ => {
+                units.extend(current.take());
+                current = Some(ReadUnit {
+                    bound,
+                    object,
+                    first_block,
+                    end_block,
+                    runs: vec![run],
+                });
+            }
+        }
+    }
+    units.extend(current);
+    units
+}
+
 /// Read units of a segment's selected runs, in scan order of their bounds.
 fn plan_reads(streams: &[SegmentStream], reverse: bool, max_gap_blocks: u32) -> Vec<ReadUnit> {
     let mut by_object = BTreeMap::<ObjectRef, Vec<UnitRun>>::new();
@@ -2553,48 +3044,14 @@ fn plan_reads(streams: &[SegmentStream], reverse: bool, max_gap_blocks: u32) -> 
                     fingerprint,
                     object_id,
                     run,
+                    first_row: 0,
                     repeats: Arc::clone(&repeats),
                 });
         }
     }
-    let nearest = |run: &StoredRun| {
-        if reverse {
-            run.max_timestamp_ns
-        } else {
-            run.min_timestamp_ns
-        }
-    };
     let mut units = Vec::new();
-    for (object, mut runs) in by_object {
-        runs.sort_unstable_by_key(|run| run.run.first_block);
-        let mut current: Option<ReadUnit> = None;
-        for run in runs {
-            let first_block = run.run.first_block;
-            let end_block = first_block.saturating_add(run.run.blocks);
-            let bound = nearest(&run.run);
-            match &mut current {
-                Some(unit) if first_block.saturating_sub(unit.end_block) <= max_gap_blocks => {
-                    unit.end_block = unit.end_block.max(end_block);
-                    unit.bound = if reverse {
-                        unit.bound.max(bound)
-                    } else {
-                        unit.bound.min(bound)
-                    };
-                    unit.runs.push(run);
-                }
-                _ => {
-                    units.extend(current.take());
-                    current = Some(ReadUnit {
-                        bound,
-                        object,
-                        first_block,
-                        end_block,
-                        runs: vec![run],
-                    });
-                }
-            }
-        }
-        units.extend(current);
+    for (object, runs) in by_object {
+        units.extend(coalesce_runs(object, runs, reverse, max_gap_blocks));
     }
     units.sort_by(|a, b| {
         let bound = if reverse {
@@ -2609,20 +3066,241 @@ fn plan_reads(streams: &[SegmentStream], reverse: bool, max_gap_blocks: u32) -> 
     units
 }
 
+/// Most blocks a read unit of an indexed run covers: the finer a limit-bound
+/// read follows rows in scan order, the less it reads to fill its limit,
+/// and the more reads it makes.
+const CHUNK_BLOCKS: u32 = 4;
+
+/// Fewest blocks a run has for a read to look up its block index: a shorter
+/// run is cheap to read whole, and no cheaper to look up.
+const INDEX_MIN_BLOCKS: u32 = 8;
+
+/// Fewest blocks a run has for a lineless count to look up its block index:
+/// a shorter run is as cheap to read as the index entry is to fetch.
+const COUNT_MIN_BLOCKS: u32 = 4;
+
+/// Objects whose block index a read fetches at once.
+const INDEX_FETCH_CONCURRENCY: usize = 32;
+
+/// How long a read waits for room in the decode budget to plan with a block
+/// index before it does without.
+const INDEX_BUDGET_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether `bounds` describe the blocks of `run`, as an index of the run's
+/// object written with it does; one that does not is not used.
+fn bounds_match(bounds: &[BlockBound], run: &StoredRun) -> bool {
+    bounds.len() == run.blocks as usize
+        && bounds
+            .iter()
+            .map(|bound| u64::from(bound.rows))
+            .sum::<u64>()
+            == u64::from(run.rows)
+        && bounds.iter().all(|bound| {
+            bound.min_timestamp_ns >= run.min_timestamp_ns
+                && bound.max_timestamp_ns <= run.max_timestamp_ns
+        })
+}
+
+/// The time before (for a read in reverse, after) which no block starts that
+/// is needed to have `limit` rows: the blocks `blocks`, as `(min, max, rows)`
+/// inside `window`, from the newest (reverse) or oldest on, hold `limit` rows
+/// wholly. A read stopping at `limit` rows reads the blocks from here on
+/// first, as it must, and the rest only if what it reads falls short.
+/// `None` when the blocks hold fewer rows than that.
+fn head_cutoff(
+    blocks: impl Iterator<Item = (i64, i64, u32)>,
+    (start_ns, end_ns): (i64, i64),
+    limit: usize,
+    reverse: bool,
+) -> Option<i64> {
+    // Reverse, by block start, newest first; forward, by block end, oldest first.
+    let mut keyed = blocks
+        .filter(|(min, max, _)| *min >= start_ns && *max <= end_ns)
+        .map(|(min, max, rows)| (if reverse { min } else { max }, rows))
+        .collect::<Vec<_>>();
+    if reverse {
+        keyed.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+    } else {
+        keyed.sort_unstable_by_key(|(key, _)| *key);
+    }
+    let mut rows = 0usize;
+    for (key, count) in keyed {
+        rows = rows.saturating_add(count as usize);
+        if rows >= limit {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// How a run's wanted blocks are grouped into read units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Slicing {
+    /// At most [`CHUNK_BLOCKS`] blocks to a unit, for a read that stops
+    /// early: the finer it follows rows in scan order, the less it reads to
+    /// fill its limit, and the more reads it makes.
+    Chunks,
+    /// As few units as the wanted blocks allow, those separated by at most
+    /// [`COALESCE_GAP_BLOCKS`] unwanted blocks sharing one: for a read that
+    /// takes every wanted row.
+    Spans,
+    /// Runs of consecutive wanted blocks only, with none between: for a
+    /// read that decodes every block of a unit, so that a block it did not
+    /// want is not decoded as a gap.
+    Exact,
+}
+
+/// `run`, as the read units of the blocks of it a read wants: those of
+/// `bounds` that overlap `window` and, when `rows` names the run's candidate
+/// rows, hold one of them. A run spans far more time than a few blocks and
+/// holds far more rows than the few a search matches, so the other blocks
+/// are left unread. Bounded by the blocks' own timestamps, not the run's.
+#[allow(clippy::too_many_arguments)]
+fn slice_run(
+    object: ObjectRef,
+    run: &UnitRun,
+    bounds: &[BlockBound],
+    (start_ns, end_ns): (i64, i64),
+    rows: Option<&HashSet<u32>>,
+    only: Option<&[bool]>,
+    slicing: Slicing,
+    cutoff: Option<i64>,
+    reverse: bool,
+) -> Vec<ReadUnit> {
+    let mut row_offsets = Vec::with_capacity(bounds.len());
+    let mut offset = run.first_row;
+    for bound in bounds {
+        row_offsets.push(offset);
+        offset = offset.saturating_add(bound.rows);
+    }
+    let wanted = |index: usize| {
+        let bound = &bounds[index];
+        only.is_none_or(|only| only[index])
+            && bound.max_timestamp_ns >= start_ns
+            && bound.min_timestamp_ns <= end_ns
+            && rows.is_none_or(|rows| {
+                let first = row_offsets[index];
+                (first..first.saturating_add(bound.rows)).any(|row| rows.contains(&row))
+            })
+    };
+    // Whether a block is read before the rest: it is, with a `cutoff`, when
+    // it reaches the cutoff. Such blocks are grouped as spans, as the read
+    // will want all of them, and the rest as chunks, as it may want few.
+    let head = |index: usize| {
+        cutoff.is_some_and(|cutoff| {
+            if reverse {
+                bounds[index].max_timestamp_ns >= cutoff
+            } else {
+                bounds[index].min_timestamp_ns <= cutoff
+            }
+        })
+    };
+    // Groups of wanted blocks, as ranges of block positions.
+    let mut groups = Vec::<(usize, usize)>::new();
+    for index in (0..bounds.len()).filter(|index| wanted(*index)) {
+        let joins = groups.last().is_some_and(|&(first, last)| {
+            let spans = match slicing {
+                Slicing::Chunks => head(index) && head(last),
+                Slicing::Spans | Slicing::Exact => slicing == Slicing::Spans,
+            };
+            let same_kind = slicing != Slicing::Chunks || head(index) == head(last);
+            same_kind
+                && match slicing {
+                    Slicing::Exact => index == last + 1,
+                    _ if spans => index - last - 1 <= COALESCE_GAP_BLOCKS as usize,
+                    _ => index - first < CHUNK_BLOCKS as usize,
+                }
+        });
+        match groups.last_mut() {
+            Some(group) if joins => group.1 = index,
+            _ => groups.push((index, index)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(first, last)| {
+            let part = &bounds[first..=last];
+            let (min, max) = (0..part.len()).filter(|index| wanted(first + index)).fold(
+                (i64::MAX, i64::MIN),
+                |(min, max), index| {
+                    (
+                        min.min(part[index].min_timestamp_ns),
+                        max.max(part[index].max_timestamp_ns),
+                    )
+                },
+            );
+            let count = part.len() as u32;
+            let first_block = run.run.first_block + first as u32;
+            ReadUnit {
+                bound: if reverse { max } else { min },
+                object,
+                first_block,
+                end_block: first_block + count,
+                runs: vec![UnitRun {
+                    stream_id: run.stream_id,
+                    labels: Arc::clone(&run.labels),
+                    fingerprint: run.fingerprint,
+                    object_id: run.object_id,
+                    run: StoredRun {
+                        min_timestamp_ns: min,
+                        max_timestamp_ns: max,
+                        rows: part.iter().map(|b| b.rows).sum(),
+                        bytes: (u64::from(run.run.bytes) * u64::from(count)
+                            / u64::from(run.run.blocks.max(1)))
+                            as u32,
+                        line_bytes: part.iter().map(|b| u64::from(b.line_bytes)).sum(),
+                        first_block,
+                        blocks: count,
+                        ..run.run
+                    },
+                    first_row: row_offsets[first],
+                    repeats: Arc::clone(&run.repeats),
+                }],
+            }
+        })
+        .collect()
+}
+
+/// The streams of the runs of `unit`, ascending and unique.
+fn unit_streams(unit: &ReadUnit) -> Vec<StreamId> {
+    let mut streams = unit
+        .runs
+        .iter()
+        .map(|run| run.stream_id)
+        .collect::<Vec<_>>();
+    streams.sort_unstable();
+    streams.dedup();
+    streams
+}
+
+fn sort_units(units: &mut [ReadUnit], reverse: bool) {
+    units.sort_by(|a, b| {
+        let bound = if reverse {
+            b.bound.cmp(&a.bound)
+        } else {
+            a.bound.cmp(&b.bound)
+        };
+        bound
+            .then(a.object.cmp(&b.object))
+            .then(a.first_block.cmp(&b.first_block))
+    });
+}
+
 /// Rows of a run's blocks in `[start_ns, end_ns]`, in timestamp order. A
 /// merged run concatenates its leaves, so its rows may need sorting; the
 /// sort is stable, keeping write order among equal timestamps.
 pub(crate) fn run_entries(blocks: &[Block], range: (i64, i64)) -> Result<Vec<LogEntry>> {
-    candidate_entries(blocks, range, |_| true)
+    candidate_entries(blocks, range, 0, |_| true)
 }
 
 /// [`run_entries`] of the rows whose index in the run passes `keep`.
 fn candidate_entries(
     blocks: &[Block],
     range: (i64, i64),
+    first_row: u32,
     keep: impl FnMut(u32) -> bool,
 ) -> Result<Vec<LogEntry>> {
-    let mut entries = run_rows_where(blocks, range, keep)?
+    let mut entries = run_rows_where(blocks, range, first_row, keep)?
         .into_iter()
         .map(|(_, entry)| entry)
         .collect::<Vec<_>>();
@@ -2638,10 +3316,11 @@ fn candidate_entries(
 fn run_rows_where(
     blocks: &[Block],
     (start_ns, end_ns): (i64, i64),
+    first_row: u32,
     mut keep: impl FnMut(u32) -> bool,
 ) -> Result<Vec<(u32, LogEntry)>> {
     let mut rows = Vec::new();
-    let mut next_row = 0u32;
+    let mut next_row = first_row;
     for block in blocks {
         let header = block_header(&block.meta)?;
         let first_row = next_row;
@@ -3162,12 +3841,32 @@ impl LogDb {
             with_metadata,
             ..
         } = plan;
+        // Blocks the indexes count are not read, and the rest are.
+        let units = self
+            .count_from_indexes(
+                namespace,
+                segment,
+                units,
+                range,
+                read,
+                &isolated,
+                &with_metadata,
+                batches,
+            )
+            .await?;
+        consume(batches)?;
         let (isolated, with_metadata) = (&isolated, &with_metadata);
         let mut loaded = futures::stream::iter(units)
-            .map(|unit| {
+            .map(|(unit, charge)| {
                 let read = Arc::clone(&shared_read);
                 async move {
-                    budget.take()?;
+                    if charge {
+                        budget.take()?;
+                    }
+                    #[cfg(test)]
+                    let _ = SAMPLE_UNIT_BYTES.try_with(|bytes| {
+                        bytes.fetch_add(unit.decode_bytes(false), Ordering::Relaxed)
+                    });
                     let decoding = budget
                         .decode(&self.memory, unit.decode_bytes(false))
                         .await?;
@@ -3785,7 +4484,7 @@ impl PendingReads for PendingRows {
     type Chunk = Vec<LogRow>;
 
     fn decode(
-        _: &UnitRun,
+        run: &UnitRun,
         blocks: &[Block],
         range: (i64, i64),
         rows: Option<&HashSet<u32>>,
@@ -3793,7 +4492,9 @@ impl PendingReads for PendingRows {
         _: Option<&LineKeep>,
     ) -> Result<Vec<LogEntry>> {
         match rows {
-            Some(rows) => candidate_entries(blocks, range, |row| rows.contains(&row)),
+            Some(rows) => {
+                candidate_entries(blocks, range, run.first_row, |row| rows.contains(&row))
+            }
             None => run_entries(blocks, range),
         }
     }
@@ -3841,7 +4542,7 @@ impl PendingReads for PendingBatches {
             },
         );
         let mut keep = |row: u32| rows.is_none_or(|rows| rows.contains(&row));
-        let mut next_row = 0u32;
+        let mut next_row = run.first_row;
         for block in blocks {
             let header = block_header(&block.meta)?;
             let first_row = next_row;
@@ -3952,12 +4653,16 @@ pub(crate) struct StreamFilter {
     /// The lineless read of a query that may count streams from segment
     /// summaries; see [`LogDb::segment_streams`].
     summaries: Option<Arc<SampleRead>>,
+    /// How many rows the read is for, when it stops once it has them. Only
+    /// the grain of its read units depends on it, never what it returns.
+    limit: Option<usize>,
 }
 
 impl StreamFilter {
     pub(crate) fn exact(exact: Vec<Label>) -> Self {
         Self {
             exact,
+            limit: None,
             selectors: Vec::new(),
             line_terms: None,
             line_keep: None,
@@ -4002,7 +4707,12 @@ impl StreamFilter {
             line_keep: None,
             labels: None,
             summaries: None,
+            limit: None,
         })
+    }
+
+    pub(crate) fn with_limit(self, limit: Option<usize>) -> Self {
+        Self { limit, ..self }
     }
 
     fn matches(&self, labels: &Labels) -> bool {

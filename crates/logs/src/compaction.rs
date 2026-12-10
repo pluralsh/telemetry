@@ -28,9 +28,10 @@ use tokio::task::JoinHandle;
 
 use crate::Namespace;
 use crate::codec::{
-    BlockGroup, ObjectRef, StoredObject, block_key, decode_directory_key, decode_object,
-    decode_tombstone, decode_tombstone_key, directory_key, directory_prefix, encode_tombstone,
-    run_key, tombstone_key, tombstone_prefix,
+    BlockBound, BlockGroup, ObjectRef, StoredObject, block_index_key, block_key,
+    decode_block_bounds, decode_directory_key, decode_object, decode_tombstone,
+    decode_tombstone_key, directory_key, directory_prefix, encode_tombstone, run_key,
+    tombstone_key, tombstone_prefix,
 };
 use crate::config::{CompactionConfig, PageConfig};
 use crate::error::{Error, Result};
@@ -79,7 +80,7 @@ struct SegmentState {
     touched: Instant,
 }
 
-/// A replaced object's blocks, directory and tombstone, deleted once
+/// A replaced object's blocks, directory, block index and tombstone, deleted once
 /// in-flight readers can no longer reference them.
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PendingDelete {
@@ -102,6 +103,7 @@ impl PendingDelete {
             })
             .collect::<Vec<_>>();
         keys.push(directory_key(namespace, segment, object));
+        keys.push(block_index_key(namespace, segment, object));
         keys.push(tombstone_key(namespace, segment, object));
         Self {
             deadline_unix_ms,
@@ -492,6 +494,37 @@ impl Compactor {
         None
     }
 
+    /// The block bounds of `tracked`'s object in block order, from its block
+    /// index, or none when it has no usable one: written before them, or not
+    /// listing exactly its blocks. A merge then computes what it needs.
+    async fn block_bounds(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        tracked: &Tracked,
+    ) -> Result<Vec<BlockBound>> {
+        let Some(record) = self
+            .storage
+            .get(block_index_key(namespace, segment, tracked.object))
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let Ok(index) = decode_block_bounds(&record.value) else {
+            return Ok(Vec::new());
+        };
+        let mut bounds = Vec::with_capacity(tracked.stored.blocks() as usize);
+        for run in &tracked.stored.runs {
+            match index.run(run.stream_id) {
+                Some(run_bounds) if run_bounds.len() == run.blocks as usize => {
+                    bounds.extend_from_slice(run_bounds);
+                }
+                _ => return Ok(Vec::new()),
+            }
+        }
+        Ok(bounds)
+    }
+
     /// Replaces `inputs` with one object in a single atomic write and
     /// schedules their blocks and directories for deletion. The merged object
     /// takes the first input's ID, so its run records overwrite that input's;
@@ -523,13 +556,21 @@ impl Compactor {
         .await?;
         ::metrics::histogram!("logs_compaction_read_seconds")
             .record(started.elapsed().as_secs_f64());
+        let bounds = futures::future::try_join_all(
+            inputs
+                .iter()
+                .map(|tracked| self.block_bounds(namespace, segment, tracked)),
+        )
+        .await?;
         let merge_inputs = inputs
             .iter()
             .zip(blocks)
-            .map(|(tracked, blocks)| MergeInput {
+            .zip(bounds)
+            .map(|((tracked, blocks), bounds)| MergeInput {
                 object_id: tracked.object.id,
                 stored: tracked.stored.clone(),
                 blocks,
+                bounds,
             })
             .collect::<Vec<_>>();
         // Decoding and re-encoding is CPU-bound and can take milliseconds;

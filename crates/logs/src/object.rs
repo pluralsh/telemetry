@@ -22,8 +22,10 @@ use common::storage::{ReadHints, RecordOp, StorageRead, Ttl};
 
 use crate::Namespace;
 use crate::codec::{
-    BlockGroup, Leaf, ObjectRef, ObjectRun, StoredObject, block_key, decode_block_index,
-    directory_key, encode_object, encode_run, object_blocks_prefix, run_key,
+    BLOCK_ERROR, BLOCK_LEVELS, BLOCK_PLAIN, BLOCK_SORTED, BlockBound, BlockGroup, BlockIndex,
+    LEVEL_SLOTS, Leaf, ObjectRef, ObjectRun, StoredObject, block_index_key, block_key,
+    decode_block_index, directory_key, encode_block_bounds, encode_object, encode_run,
+    object_blocks_prefix, run_key,
 };
 use crate::config::PageConfig;
 use crate::error::{Error, Result};
@@ -67,6 +69,10 @@ impl BlockHeader {
 pub(crate) struct Block {
     pub meta: Bytes,
     pub lines: Option<Bytes>,
+    /// What [`encode_block`] saw of the rows it encoded, or what an index
+    /// recorded of a block copied unchanged. `None` for a block read from
+    /// storage; see [`Block::bound`].
+    pub stats: Option<BlockBound>,
     /// Decompressed bodies, kept once a decode needs them and shared by
     /// clones, so a cached block is decompressed at most once.
     bodies: Arc<Bodies>,
@@ -91,8 +97,33 @@ impl Block {
         Self {
             meta,
             lines,
+            stats: None,
             bodies: Arc::default(),
         }
+    }
+
+    /// The block's [`BlockBound`]: as recorded when it was encoded, or else
+    /// from its meta value, which holds every row's timestamp and structured
+    /// metadata.
+    pub(crate) fn bound(&self) -> Result<BlockBound> {
+        if let Some(stats) = self.stats {
+            return Ok(stats);
+        }
+        let mut builder = BoundBuilder::default();
+        decode_samples_where(
+            self,
+            (i64::MIN, i64::MAX),
+            |_| true,
+            &FieldSelection::All,
+            |_, sample| {
+                builder.push(
+                    sample.timestamp_ns,
+                    sample.line_len as usize,
+                    sample.structured_metadata.iter(),
+                );
+            },
+        )?;
+        builder.finish()
     }
 
     /// Stored size of the values held.
@@ -186,6 +217,108 @@ impl FieldSelection {
     }
 }
 
+/// Accumulates a block's [`BlockBound`] row by row.
+#[derive(Debug)]
+struct BoundBuilder {
+    min: i64,
+    max: i64,
+    rows: u32,
+    line_bytes: u64,
+    last: i64,
+    sorted: bool,
+    error: bool,
+    plain: bool,
+    levels: [u32; LEVEL_SLOTS],
+    level_bytes: [u32; LEVEL_SLOTS],
+    levels_counted: bool,
+}
+
+impl Default for BoundBuilder {
+    fn default() -> Self {
+        Self {
+            min: i64::MAX,
+            max: i64::MIN,
+            rows: 0,
+            line_bytes: 0,
+            last: i64::MIN,
+            sorted: true,
+            error: false,
+            plain: true,
+            levels: [0; LEVEL_SLOTS],
+            level_bytes: [0; LEVEL_SLOTS],
+            levels_counted: true,
+        }
+    }
+}
+
+impl BoundBuilder {
+    fn push<'a>(
+        &mut self,
+        timestamp_ns: i64,
+        line_len: usize,
+        fields: impl IntoIterator<Item = &'a Field>,
+    ) {
+        self.min = self.min.min(timestamp_ns);
+        self.max = self.max.max(timestamp_ns);
+        self.sorted &= timestamp_ns >= self.last;
+        self.last = timestamp_ns;
+        self.rows = self.rows.saturating_add(1);
+        self.line_bytes = self.line_bytes.saturating_add(line_len as u64);
+        let mut level = Some(0usize);
+        for field in fields {
+            if field.name == crate::level::DETECTED_LEVEL {
+                level = crate::level::code(&field.value).map(usize::from);
+            } else {
+                self.plain = false;
+                if field.name == ERROR_METADATA {
+                    self.error = true;
+                }
+            }
+        }
+        match level {
+            Some(code) => {
+                self.levels[code] = self.levels[code].saturating_add(1);
+                self.level_bytes[code] = self.level_bytes[code].saturating_add(line_len as u32);
+            }
+            None => self.levels_counted = false,
+        }
+    }
+
+    fn finish(self) -> Result<BlockBound> {
+        if self.rows == 0 {
+            return Err(Error::Invalid("cannot bound an empty block".to_owned()));
+        }
+        let mut flags = 0;
+        for (set, flag) in [
+            (self.sorted, BLOCK_SORTED),
+            (self.error, BLOCK_ERROR),
+            (self.plain, BLOCK_PLAIN),
+            (self.levels_counted, BLOCK_LEVELS),
+        ] {
+            if set {
+                flags |= flag;
+            }
+        }
+        Ok(BlockBound {
+            min_timestamp_ns: self.min,
+            max_timestamp_ns: self.max,
+            rows: self.rows,
+            line_bytes: to_u32(self.line_bytes as usize, "block line bytes")?,
+            flags,
+            levels: if self.levels_counted {
+                self.levels
+            } else {
+                [0; LEVEL_SLOTS]
+            },
+            level_bytes: if self.levels_counted {
+                self.level_bytes
+            } else {
+                [0; LEVEL_SLOTS]
+            },
+        })
+    }
+}
+
 /// A block's meta value is `0x03 │ min ts │ max ts │ rows │ line bytes │
 /// body length │ zstd body`, the body holding, with every integer an
 /// unsigned LEB128 varint:
@@ -219,10 +352,20 @@ pub(crate) fn encode_block(entries: &[LogEntry]) -> Result<Block> {
         Vec::with_capacity(LINES_HEADER_LEN + zstd::zstd_safe::compress_bound(lines_body.len()));
     lines.put_u8(LINES_FORMAT);
     lines.put_u32(line_bytes);
-    Ok(Block::new(
+    let mut stats = BoundBuilder::default();
+    for entry in entries {
+        stats.push(
+            entry.timestamp_ns,
+            entry.line.len(),
+            entry.structured_metadata.iter(),
+        );
+    }
+    let mut block = Block::new(
         compress_after(meta, &meta_body)?,
         Some(compress_after(lines, &lines_body)?),
-    ))
+    );
+    block.stats = Some(stats.finish()?);
+    Ok(block)
 }
 
 /// `header` followed by the zstd frame of `body`.
@@ -679,6 +822,10 @@ pub(crate) struct MergeInput {
     pub object_id: u64,
     pub stored: StoredObject,
     pub blocks: Vec<Block>,
+    /// The [`BlockBound`] of each of `blocks`, from the object's block index,
+    /// or empty when it has none. A block copied unchanged keeps its bound
+    /// rather than have it computed from the block again.
+    pub bounds: Vec<BlockBound>,
 }
 
 /// Builds the one object replacing `inputs` (given in ID order): each
@@ -692,6 +839,7 @@ pub(crate) fn merge_objects(config: &PageConfig, inputs: Vec<MergeInput>) -> Res
     let mut streams = BTreeMap::<StreamId, MergedStream>::new();
     for input in inputs {
         let mut blocks = input.blocks.into_iter();
+        let mut bounds = input.bounds.into_iter();
         for run in &input.stored.runs {
             let MergedStream {
                 blocks: merged,
@@ -709,12 +857,21 @@ pub(crate) fn merge_objects(config: &PageConfig, inputs: Vec<MergeInput>) -> Res
             });
             let mut rows = 0u32;
             for _ in 0..run.blocks {
-                let block = blocks.next().ok_or_else(|| {
+                let mut block = blocks.next().ok_or_else(|| {
                     Error::Corrupt("object has fewer blocks than its directory".to_owned())
                 })?;
                 let header = block_header(&block.meta)?;
+                let bound = bounds.next();
                 rows = rows.saturating_add(header.rows);
                 if pending.is_empty() && header.rows as usize >= config.rows_per_block {
+                    // Kept only if it says what the block's header does: an
+                    // index that does not fit its block is not carried.
+                    block.stats = bound.filter(|bound| {
+                        bound.min_timestamp_ns == header.min_timestamp_ns
+                            && bound.max_timestamp_ns == header.max_timestamp_ns
+                            && bound.rows == header.rows
+                            && bound.line_bytes == header.line_bytes
+                    });
                     merged.push(block)?;
                     continue;
                 }
@@ -824,8 +981,10 @@ pub(crate) fn object_records(
     if built.blocks.is_empty() {
         return Err(Error::Invalid("cannot write an empty object".to_owned()));
     }
+    let mut bounds = Vec::with_capacity(built.blocks.len());
     for (index, block) in built.blocks.into_iter().enumerate() {
         let index = to_u32(index, "object block count")?;
+        bounds.push(block.bound()?);
         let lines = block
             .lines
             .ok_or_else(|| Error::Invalid("object blocks must hold their lines".to_owned()))?;
@@ -875,7 +1034,30 @@ pub(crate) fn object_records(
         encode_object(&stored)?,
         properties.ttl,
     ));
+    ops.push(RecordOp::put_with_ttl(
+        block_index_key(namespace, segment, object),
+        encode_block_bounds(&block_index_of(&stored, &bounds)?)?,
+        properties.ttl,
+    ));
     Ok(stored)
+}
+
+/// The [`BlockIndex`] of an object whose runs `stored` lists, from the
+/// bounds of its blocks in order.
+pub(crate) fn block_index_of(stored: &StoredObject, bounds: &[BlockBound]) -> Result<BlockIndex> {
+    let mut index = BlockIndex::default();
+    let mut first = 0usize;
+    for run in &stored.runs {
+        let end = first
+            .checked_add(run.blocks as usize)
+            .filter(|end| *end <= bounds.len())
+            .ok_or_else(|| Error::Corrupt("object runs exceed its blocks".to_owned()))?;
+        index
+            .runs
+            .push((run.stream_id, bounds[first..end].to_vec()));
+        first = end;
+    }
+    Ok(index)
 }
 
 /// Blocks `range` of `object`, in order, with their lines only when `needs`
@@ -1879,6 +2061,7 @@ mod tests {
                 .collect(),
         };
         MergeInput {
+            bounds: Vec::new(),
             object_id,
             stored,
             blocks: built.blocks,
@@ -2024,6 +2207,88 @@ mod tests {
     }
 
     proptest! {
+        /// What is recorded of a block as it is encoded is what a block read
+        /// back from storage says of itself, so the two ways of getting a
+        /// bound, and an index written either way, agree.
+        #[test]
+        fn recorded_bounds_equal_bounds_recomputed_from_the_stored_block(
+            rows in prop::collection::vec(
+                (
+                    any::<i64>(),
+                    "\\PC{0,40}",
+                    prop::collection::btree_map(
+                        prop::sample::select(vec![
+                            "detected_level".to_owned(),
+                            "__error__".to_owned(),
+                            "trace_id".to_owned(),
+                            "pod".to_owned(),
+                        ]),
+                        prop::sample::select(vec![
+                            "info".to_owned(),
+                            "error".to_owned(),
+                            "fatal".to_owned(),
+                            "weird".to_owned(),
+                            "x".to_owned(),
+                        ]),
+                        0..4,
+                    ),
+                ),
+                1..64,
+            ),
+            sorted in any::<bool>(),
+        ) {
+            let mut rows: Vec<_> = rows
+                .into_iter()
+                .map(|(timestamp, line, fields)| {
+                    let fields = fields
+                        .into_iter()
+                        .map(|(name, value)| Field::new(name, value))
+                        .collect();
+                    LogEntry::with_structured_metadata(timestamp, line, Fields::new(fields).unwrap())
+                })
+                .collect();
+            if sorted {
+                rows.sort_by_key(|row| row.timestamp_ns);
+            }
+            let block = encode_block(&rows).unwrap();
+            let recorded = block.stats.expect("encoding records the bound");
+            // As read back from storage: the stored values only.
+            let stored = Block::new(block.meta.clone(), block.lines.clone());
+            prop_assert!(stored.stats.is_none());
+            let recomputed = stored.bound().unwrap();
+            prop_assert_eq!(recorded, recomputed);
+            // And it says what the block's header and rows say.
+            let header = block_header(&block.meta).unwrap();
+            prop_assert_eq!(recorded.rows, header.rows);
+            prop_assert_eq!(recorded.line_bytes, header.line_bytes);
+            prop_assert_eq!(recorded.min_timestamp_ns, header.min_timestamp_ns);
+            prop_assert_eq!(recorded.max_timestamp_ns, header.max_timestamp_ns);
+            prop_assert_eq!(
+                recorded.sorted(),
+                rows.windows(2).all(|pair| pair[0].timestamp_ns <= pair[1].timestamp_ns)
+            );
+            prop_assert_eq!(
+                recorded.error_metadata(),
+                rows.iter().any(|row| row.structured_metadata.iter().any(|f| f.name == "__error__"))
+            );
+            prop_assert_eq!(
+                recorded.plain(),
+                rows.iter().all(|row| row
+                    .structured_metadata
+                    .iter()
+                    .all(|f| f.name == "detected_level"))
+            );
+            if recorded.levels_counted() {
+                prop_assert_eq!(recorded.levels.iter().map(|n| u64::from(*n)).sum::<u64>(), rows.len() as u64);
+                prop_assert_eq!(
+                    recorded.level_bytes.iter().map(|n| u64::from(*n)).sum::<u64>(),
+                    u64::from(header.line_bytes)
+                );
+            } else {
+                prop_assert!(recorded.levels.iter().all(|n| *n == 0));
+            }
+        }
+
         #[test]
         fn blocks_round_trip(lines in prop::collection::vec("[ -~]{0,80}", 1..200)) {
             let rows: Vec<_> = lines.into_iter().enumerate()

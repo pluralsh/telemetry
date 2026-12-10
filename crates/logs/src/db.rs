@@ -54,6 +54,7 @@ use crate::search::{
 };
 
 mod block_cache;
+mod block_index;
 mod query;
 mod rollup;
 mod summary;
@@ -98,6 +99,10 @@ const SEGMENT_READ_CONCURRENCY: usize = 16;
 /// its stream metadata and the read units [`PIPELINE_UNITS`] admits.
 const SEGMENT_LOOKAHEAD: usize = 4;
 /// Read units an early-stopping log read keeps in flight across segments.
+/// Each holds its share of the decode budget until it is read, so a wider
+/// window holds more of it for units a satisfied read never needed: at 128,
+/// a 33-hour list held 37 MiB at its peak and at 32 under 24 MiB, as fast,
+/// while below 16 the read waits on its own round trips.
 const PIPELINE_UNITS: usize = 2 * PAGE_READ_CONCURRENCY;
 /// Estimated decoded bytes a budget's read units may hold at once, which
 /// bounds the memory concurrent segments add.
@@ -111,8 +116,13 @@ const DECODE_OVERDRAFT_DIVISOR: u64 = 4;
 /// The overdraft's floor, so a small budget still lets reads progress.
 const DECODE_OVERDRAFT_MIN: u64 = (DECODE_BYTES_IN_FLIGHT / 4) as u64;
 
-/// How long a read past its overdraft waits for budget before giving way.
+/// How long a read past its overdraft waits for budget before it overdraws
+/// further, up to [`DECODE_OVERDRAFT_HARD_FACTOR`] times the overdraft.
 const OVERDRAFT_WAIT: Duration = Duration::from_secs(5);
+
+/// How many times its overdraft a read that has waited out
+/// [`OVERDRAFT_WAIT`] may overdraw in all before it fails with backpressure.
+const DECODE_OVERDRAFT_HARD_FACTOR: u64 = 2;
 /// Segments whose discovery catalogs are scanned concurrently.
 const SEGMENT_DISCOVERY_CONCURRENCY: usize = 16;
 /// Larger per-segment stream sets are recomputed rather than cached, which
@@ -203,10 +213,17 @@ pub(crate) struct PageBudget {
     outstanding: Arc<AtomicUsize>,
     /// Bytes read units hold beyond what the decode budgets had free.
     overdraft: Arc<AtomicU64>,
+    /// Bytes of decoding this budget's units hold now, and the most they have
+    /// at once: what the query takes from reads beside it.
+    held: Arc<AtomicU64>,
+    peak: AtomicU64,
     /// Taken while a unit acquires its permits, so a unit holds both its
     /// share of this budget and of the process's or waits for them, never
     /// holding one while another of this budget's units holds the other.
     admission: Mutex<()>,
+    /// Bytes of decoding this budget's units were charged, for tests.
+    #[cfg(test)]
+    admitted: AtomicU64,
 }
 
 /// A read unit's share of its [`PageBudget`] and of the process's
@@ -223,6 +240,9 @@ pub(crate) struct DecodePermit {
     overdrawn: u64,
     outstanding: Arc<AtomicUsize>,
     overdraft: Arc<AtomicU64>,
+    /// Bytes of decoding this permit holds, which [`PageBudget::peak`] sums.
+    bytes: u64,
+    held: Arc<AtomicU64>,
 }
 
 impl DecodePermit {
@@ -246,6 +266,9 @@ impl DecodePermit {
         self.overdraft
             .fetch_sub(self.overdrawn - kept, Ordering::AcqRel);
         self.overdrawn = kept;
+        let bytes = self.bytes.min(u64::from(keep));
+        self.held.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        self.bytes = bytes;
         Some(self)
     }
 }
@@ -254,8 +277,27 @@ impl Drop for DecodePermit {
     fn drop(&mut self) {
         self.outstanding.fetch_sub(1, Ordering::AcqRel);
         self.overdraft.fetch_sub(self.overdrawn, Ordering::AcqRel);
+        self.held.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
+
+impl Drop for PageBudget {
+    /// Reports what the query held of the decode budget at most, for a query
+    /// whose reads are bounded by a page limit, as a user's are.
+    fn drop(&mut self) {
+        let peak = self.peak.load(Ordering::Acquire);
+        if self.limit != usize::MAX && peak > 0 {
+            ::metrics::histogram!("logs_query_decode_peak_bytes").record(peak as f64);
+        }
+        #[cfg(test)]
+        PEAK_DECODE_BYTES.fetch_max(peak, Ordering::AcqRel);
+    }
+}
+
+/// The most decoding any query dropped since the last reset held at once, for
+/// profiles.
+#[cfg(test)]
+pub(crate) static PEAK_DECODE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl PageBudget {
     pub(crate) fn new(limit: usize) -> Self {
@@ -265,7 +307,11 @@ impl PageBudget {
             decoding: Arc::new(Semaphore::new(DECODE_BYTES_IN_FLIGHT as usize)),
             outstanding: Arc::default(),
             overdraft: Arc::default(),
+            held: Arc::default(),
+            peak: AtomicU64::new(0),
             admission: Mutex::new(()),
+            #[cfg(test)]
+            admitted: AtomicU64::new(0),
         }
     }
 
@@ -315,9 +361,33 @@ impl PageBudget {
                         .map_err(|_| Error::Query("decode budget closed".into()))?;
                     Ok::<_, Error>((budget, memory.decode(u64::from(weight)).await?))
                 })
-                .await
-                .map_err(|_| Error::Backpressure)??;
-                charged = Some(waited);
+                .await;
+                match waited {
+                    Ok(waited) => charged = Some(waited?),
+                    // Other reads kept the budget for the whole wait. A read
+                    // that is busy is slow, not wrong, so rather than fail
+                    // it, which a burst of queries on a small budget does to
+                    // whichever waits longest, it overdraws one more unit,
+                    // up to a hard limit that keeps the memory bounded. Its
+                    // held rows are released as this unit lets the read
+                    // move on.
+                    Err(_) => {
+                        let used = self.overdraft.load(Ordering::Acquire);
+                        let limit = (memory.decode_capacity() / DECODE_OVERDRAFT_DIVISOR)
+                            .max(DECODE_OVERDRAFT_MIN)
+                            .saturating_mul(DECODE_OVERDRAFT_HARD_FACTOR);
+                        if used + u64::from(weight) > limit {
+                            ::metrics::counter!(
+                                "logs_memory_budget_rejections_total", "budget" => "decode"
+                            )
+                            .increment(1);
+                            return Err(Error::ReadBackpressure);
+                        }
+                        ::metrics::counter!("logs_decode_overdraft_grants_total").increment(1);
+                        overdrawn = u64::from(weight);
+                        self.overdraft.fetch_add(overdrawn, Ordering::AcqRel);
+                    }
+                }
             }
         }
         let (budget, process) = match charged {
@@ -325,12 +395,16 @@ impl PageBudget {
             None => (None, None),
         };
         self.outstanding.fetch_add(1, Ordering::AcqRel);
+        let held = self.held.fetch_add(u64::from(weight), Ordering::AcqRel) + u64::from(weight);
+        self.peak.fetch_max(held, Ordering::AcqRel);
         Ok(DecodePermit {
             budget,
             process,
             overdrawn,
             outstanding: Arc::clone(&self.outstanding),
             overdraft: Arc::clone(&self.overdraft),
+            bytes: u64::from(weight),
+            held: Arc::clone(&self.held),
         })
     }
 
@@ -414,6 +488,9 @@ pub struct LogDb {
     /// The current summary of each segment the last pass saw, so passes
     /// read only a segment's next object ID to find it unchanged.
     summarized: std::sync::Mutex<HashMap<(Namespace, SegmentId), SegmentSummary>>,
+    /// Segments whose objects with long runs all have a block index, which
+    /// only objects written before indexes lack.
+    block_indexed: std::sync::Mutex<HashSet<(Namespace, SegmentId)>>,
     /// Likewise the current summary of each rollup period.
     period_summaries:
         std::sync::Mutex<HashMap<(Namespace, SegmentId), crate::codec::PeriodSummary>>,
@@ -621,6 +698,7 @@ impl LogDb {
             settle_after: config.compaction.finalize_after,
             summary_bucket: summary::SUMMARY_BUCKET,
             summarized: std::sync::Mutex::default(),
+            block_indexed: std::sync::Mutex::default(),
             period_summaries: std::sync::Mutex::default(),
         })
     }
@@ -723,6 +801,7 @@ impl LogDb {
             settle_after: config.compaction.finalize_after,
             summary_bucket: summary::SUMMARY_BUCKET,
             summarized: std::sync::Mutex::default(),
+            block_indexed: std::sync::Mutex::default(),
             period_summaries: std::sync::Mutex::default(),
         })
     }

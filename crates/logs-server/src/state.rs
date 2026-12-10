@@ -152,6 +152,7 @@ impl AppState {
         state.start_durable_flush_task().await;
         state.start_rollup_task().await;
         state.start_summary_task().await;
+        state.start_block_index_task().await;
         Ok(state)
     }
 
@@ -449,6 +450,40 @@ impl AppState {
                             }
                         };
                         ::metrics::counter!("logs_summary_passes_total", "outcome" => outcome)
+                            .increment(1);
+                    },
+                }
+            }
+        });
+        self.tasks.lock().await.push(task);
+    }
+
+    /// Periodically indexes the blocks of objects written before block
+    /// indexes, so that limit-bound log reads of older segments stop early.
+    async fn start_block_index_task(&self) {
+        let seconds = self.config.summary_interval_seconds;
+        if self.config.mode == ServerMode::Reader || seconds == 0 {
+            return;
+        }
+        let state = self.clone();
+        let interval = Duration::from_secs(seconds);
+        let task = spawn_periodic(interval, self.cancellation.clone(), move || {
+            let state = state.clone();
+            async move {
+                tokio::select! {
+                    () = state.cancellation.cancelled() => {}
+                    indexed = state.db.index_blocks() => {
+                        // `idle` passes found nothing left to index.
+                        let outcome = match indexed {
+                            Ok(0) => "idle",
+                            Ok(_) => "ok",
+                            Err(error) => {
+                                tracing::warn!(%error, "Logs block index backfill failed");
+                                ::metrics::counter!("logs_block_index_errors_total").increment(1);
+                                "error"
+                            }
+                        };
+                        ::metrics::counter!("logs_block_index_passes_total", "outcome" => outcome)
                             .increment(1);
                     },
                 }

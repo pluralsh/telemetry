@@ -889,7 +889,9 @@ fn query_error(error: plural_logs::Error) -> ApiError {
 pub(crate) fn logs_error(error: plural_logs::Error) -> ApiError {
     match error {
         plural_logs::Error::Invalid(_) => ApiError::bad_request(error),
-        plural_logs::Error::Backpressure => ApiError::too_many_requests(error),
+        plural_logs::Error::Backpressure | plural_logs::Error::ReadBackpressure => {
+            ApiError::too_many_requests(error)
+        }
         plural_logs::Error::Unavailable(_)
         | plural_logs::Error::Storage(_)
         | plural_logs::Error::Shard(_) => ApiError::unavailable(error),
