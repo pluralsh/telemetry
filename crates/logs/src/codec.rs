@@ -2030,7 +2030,7 @@ mod block_index_tests {
         miscounted.levels[1] = 1;
         let mut mismeasured = leveled(1, 10);
         mismeasured.level_bytes[0] += 1;
-        for wrong in [mismeasured] {
+        for wrong in [miscounted, mismeasured] {
             assert!(
                 decode_block_bounds(
                     &encode_block_bounds(&BlockIndex {

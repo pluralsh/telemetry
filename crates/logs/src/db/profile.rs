@@ -1394,7 +1394,7 @@ impl slatedb::object_store::ObjectStore for SlowStore {
         tokio::time::sleep(self.latency).await;
         let result = self.inner.get_opts(location, options).await;
         if let Ok(read) = &result {
-            let bytes = (read.range.end - read.range.start) as u64;
+            let bytes = read.range.end - read.range.start;
             GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
             // `PROFILE_MBPS` models each read's transfer at that rate, as one
             // S3 connection streams, on top of its round trip.
@@ -3255,7 +3255,7 @@ async fn profile_window_in_run() {
     let histogram = std::env::var("PROFILE_QUERY").as_deref() == Ok("histogram");
     let queries = [
         (
-            if histogram { "list" } else { "list" },
+            if histogram { "histogram" } else { "list" },
             if histogram {
                 format!(
                     r#"sum by (detected_level) (count_over_time({{cluster="{cluster}"}}[300s]))"#
