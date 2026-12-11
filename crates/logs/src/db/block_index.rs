@@ -37,12 +37,27 @@ const BOUND_BATCH_CONCURRENCY: usize = 8;
 /// Objects indexed at once.
 const OBJECTS_AT_ONCE: usize = 4;
 
+/// What one [`LogDb::index_blocks_pass`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct IndexPass {
+    /// Objects indexed.
+    pub(crate) indexed: usize,
+    /// Segments that may still hold objects to index when it began.
+    pub(crate) pending: usize,
+}
+
 impl LogDb {
     /// Indexes the objects of segments that have long runs and no block
     /// index. Returns the objects indexed.
     pub async fn index_blocks(&self) -> Result<usize> {
+        Ok(self.index_blocks_pass().await?.indexed)
+    }
+
+    /// [`Self::index_blocks`], with how many segments may still hold
+    /// objects to index when the pass began.
+    pub(crate) async fn index_blocks_pass(&self) -> Result<IndexPass> {
         let (Some(writer), Some(slate)) = (self.writer.clone(), self.storage.slate_read()) else {
-            return Ok(0);
+            return Ok(IndexPass::default());
         };
         let mut segments = Vec::new();
         for (prefix, _) in slate.segment_sizes() {
@@ -62,19 +77,16 @@ impl LogDb {
                 .expect("block index cache poisoned")
                 .retain(|key| live.contains(key));
         }
-        {
+        let pending = {
             let done = self
                 .block_indexed
                 .lock()
                 .expect("block index cache poisoned");
-            let pending = segments
+            segments
                 .iter()
                 .filter(|(namespace, segment)| !done.contains(&(namespace.clone(), *segment)))
-                .count();
-            // Segments that may still hold objects to index; zero once the
-            // backlog is worked off.
-            ::metrics::gauge!("logs_block_index_pending_segments").set(pending as f64);
-        }
+                .count()
+        };
         let mut indexed = 0;
         for (namespace, segment) in segments {
             if indexed >= OBJECTS_PER_PASS {
@@ -104,7 +116,7 @@ impl LogDb {
                 }
             }
         }
-        Ok(indexed)
+        Ok(IndexPass { indexed, pending })
     }
 
     /// Indexes up to `limit` objects of `segment` that need it, and marks the
@@ -222,32 +234,39 @@ impl LogDb {
         object: ObjectRef,
         stored: &StoredObject,
     ) -> Result<Vec<BlockBound>> {
-        let batches = bound_batches(&header_costs(stored));
+        let costs = header_costs(stored);
+        let batches = bound_batches(&costs);
         let mut bounds = Vec::with_capacity(stored.blocks() as usize);
         for wave in batches.chunks(BOUND_BATCH_CONCURRENCY) {
-            let read = futures::future::try_join_all(
-                wave.iter()
-                    .map(|batch| self.batch_bounds(namespace, segment, object, batch.clone())),
-            )
+            let read = futures::future::try_join_all(wave.iter().map(|batch| {
+                let estimate = costs[batch.start as usize..batch.end as usize]
+                    .iter()
+                    .sum::<u64>();
+                self.batch_bounds(namespace, segment, object, batch.clone(), estimate)
+            }))
             .await?;
             bounds.extend(read.into_iter().flatten());
         }
         Ok(bounds)
     }
 
-    /// The bounds of the blocks `batch` of `object`. Their headers are
-    /// fetched first, then held in the decode budget for exactly what
-    /// decoding them takes, which each header records, while they are
-    /// summarized off the async workers. What is fetched before it is
-    /// charged is one batch's stored headers, a fraction of what they
-    /// decode to.
+    /// The bounds of the blocks `batch` of `object`, whose headers are
+    /// estimated to take `estimate` bytes to hold. That much of the decode
+    /// budget is held before they are fetched, so that concurrent batches
+    /// never hold more than the budget allows, and once fetched it is cut to
+    /// exactly what decoding them takes, which each header records. In the
+    /// rare case that is more than the estimate, the estimate is given back
+    /// and the exact amount waited for afresh, rather than waited for while
+    /// holding part of it. The headers are summarized off the async workers.
     async fn batch_bounds(
         &self,
         namespace: &Namespace,
         segment: SegmentId,
         object: ObjectRef,
         batch: std::ops::Range<u32>,
+        estimate: u64,
     ) -> Result<Vec<BlockBound>> {
+        let mut permit = self.memory.decode(estimate).await?;
         let blocks = read_blocks(
             self.storage.as_ref(),
             namespace,
@@ -258,11 +277,17 @@ impl LogDb {
             ReadHints::default(),
         )
         .await?;
-        let charge = blocks
+        let exact = blocks
             .iter()
             .map(|block| block.resident_len().map(|len| len as u64))
             .sum::<Result<u64>>()?;
-        let _permit = self.memory.decode(charge).await?;
+        if exact <= estimate {
+            permit.shrink_to(exact);
+        } else {
+            drop(permit);
+            permit = self.memory.decode(exact).await?;
+        }
+        let _permit = permit;
         tokio::task::spawn_blocking(move || {
             blocks.iter().map(Block::bound).collect::<Result<Vec<_>>>()
         })
@@ -271,9 +296,10 @@ impl LogDb {
     }
 }
 
-/// An upper bound on what decoding each block's header takes, for sizing
-/// batches before the headers are read: twice its share of its run's
-/// encoded bytes, which count its lines too.
+/// An estimate of what holding each block's header takes, fetched and
+/// decoded, for reserving it and sizing batches before the headers are
+/// read: twice its share of its run's encoded bytes, which count its lines
+/// too, as a read of headers alone is charged. Headers rarely come near it.
 fn header_costs(stored: &StoredObject) -> Vec<u64> {
     stored
         .runs

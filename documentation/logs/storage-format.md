@@ -374,13 +374,16 @@ passes of up to 64 objects back to back, newest segment first, until one
 finds nothing left, so a backlog drains in one go rather than a pass an
 interval. It reads the block meta of each such object once and writes its
 index, four objects at a time, yielding to ingest between them. An object's
-headers are read in batches of at most 64 blocks, eight batches at once,
-each charged to the decode budget for exactly what it decodes to once
-fetched, and summarized off the async workers.
+headers are read in batches of at most 64 blocks, eight batches at once.
+Each batch holds the decode budget for an estimate of its headers before it
+fetches them (twice their share of their runs' encoded bytes, as a read of
+headers is charged), cut to exactly what they decode to once fetched, and is
+summarized off the async workers, so the backfill never holds more than the
+budget allows.
 `logs_block_indexes_backfilled_total` counts objects indexed,
 `logs_block_index_passes_total` passes by `outcome`, and
-`logs_block_index_pending_segments` the segments that may still hold objects
-to index, zero once the backlog is worked off. Until an object is indexed,
+`logs_block_index_pending_segments` the segments of every shard that may
+still hold objects to index, zero once the backlog is worked off. Until an object is indexed,
 reads of its long runs read them whole, and charge the decode budget for
 all of it, so a list over old data deep in a rolled-up day holds far more
 of the budget than it will once indexed. `logs_block_index_lookups_total` counts, by

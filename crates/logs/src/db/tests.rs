@@ -5652,6 +5652,60 @@ mod block_index {
         db.close().await.unwrap();
     }
 
+    /// The backfill holds the decode budget for a batch of block headers
+    /// before it fetches them, so with no room it reads no block at all and
+    /// waits; once there is room it indexes, and gives all of it back.
+    #[tokio::test]
+    async fn the_backfill_reserves_the_decode_budget_before_it_reads() {
+        let mut db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("reserved").unwrap();
+        populate(&db, &namespace, 12, 17).await;
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        forget_indexes(&db, &namespace).await;
+        fn class(key: &[u8]) -> &'static str {
+            match crate::codec::key_record_type(key) {
+                Some(6) => "block",
+                _ => "other",
+            }
+        }
+        let counting = Arc::new(common::storage::counting::CountingStorage::new(
+            db.storage.clone(),
+            class,
+        ));
+        db.storage = counting.clone();
+        let blocks_read =
+            |reads: std::collections::BTreeMap<_, common::storage::counting::ReadStats>| {
+                reads
+                    .iter()
+                    .filter(|((_, class), _)| *class == "block")
+                    .map(|(_, stats)| stats.records)
+                    .sum::<u64>()
+            };
+
+        let capacity = db.memory.decode_available();
+        let held = db.memory.decode(capacity).await.unwrap();
+        counting.take();
+        let waited = tokio::time::timeout(Duration::from_millis(300), db.index_blocks_pass()).await;
+        assert!(waited.is_err(), "indexed with no decode budget free");
+        assert_eq!(
+            blocks_read(counting.take()),
+            0,
+            "blocks read before budget was held"
+        );
+
+        drop(held);
+        let pass = db.index_blocks_pass().await.unwrap();
+        assert!(pass.indexed > 0);
+        assert!(pass.pending > 0, "a pass with work to do reports a backlog");
+        assert!(blocks_read(counting.take()) > 0);
+        assert_eq!(db.memory.decode_available(), capacity, "budget leaked");
+        while db.index_blocks().await.unwrap() > 0 {}
+        let drained = db.index_blocks_pass().await.unwrap();
+        assert_eq!((drained.indexed, drained.pending), (0, 0), "backlog left");
+        db.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn single_block_runs_are_indexed_too() {
         let mut config = indexing_config();
