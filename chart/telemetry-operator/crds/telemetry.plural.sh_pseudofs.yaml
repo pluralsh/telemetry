@@ -128,8 +128,9 @@ spec:
                   search:
                     default: {}
                     description: |-
-                      PseudoFSSearchSpec bounds Glob and Grep requests. Requests that leave a
+                      PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
                       limit unset use its default; larger requested values are capped.
+                      The operator applies Tree defaults when the PseudoFS image supports Tree.
                     properties:
                       defaultGlobResults:
                         default: 1000
@@ -144,6 +145,20 @@ spec:
                       defaultGrepMatches:
                         default: 100
                         format: int64
+                        minimum: 1
+                        type: integer
+                      defaultTreeDepth:
+                        description: DefaultTreeDepth defaults to 32 on images that
+                          support Tree.
+                        format: int64
+                        maximum: 4294967295
+                        minimum: 1
+                        type: integer
+                      defaultTreeResults:
+                        description: DefaultTreeResults defaults to 1000 on images
+                          that support Tree.
+                        format: int64
+                        maximum: 4294967295
                         minimum: 1
                         type: integer
                       grepConcurrency:
@@ -184,13 +199,33 @@ spec:
                       maxScannedEntries:
                         default: 1000000
                         description: |-
-                          MaxScannedEntries is how many directory entries one Glob or Grep walk
-                          may read before failing with RESOURCE_EXHAUSTED.
+                          MaxScannedEntries is how many directory entries one Tree, Glob, or Grep
+                          walk may read before failing with RESOURCE_EXHAUSTED.
                         format: int64
+                        minimum: 1
+                        type: integer
+                      maxTreeDepth:
+                        description: MaxTreeDepth defaults to 256 on images that support
+                          Tree.
+                        format: int64
+                        maximum: 4294967295
+                        minimum: 1
+                        type: integer
+                      maxTreeResults:
+                        description: MaxTreeResults defaults to 10000 on images that
+                          support Tree.
+                        format: int64
+                        maximum: 4294967295
                         minimum: 1
                         type: integer
                     type: object
                     x-kubernetes-validations:
+                    - message: defaultTreeDepth must not exceed maxTreeDepth
+                      rule: '!has(self.defaultTreeDepth) || !has(self.maxTreeDepth)
+                        || self.defaultTreeDepth <= self.maxTreeDepth'
+                    - message: defaultTreeResults must not exceed maxTreeResults
+                      rule: '!has(self.defaultTreeResults) || !has(self.maxTreeResults)
+                        || self.defaultTreeResults <= self.maxTreeResults'
                     - message: defaultGlobResults must not exceed maxGlobResults
                       rule: '!has(self.defaultGlobResults) || !has(self.maxGlobResults)
                         || self.defaultGlobResults <= self.maxGlobResults'

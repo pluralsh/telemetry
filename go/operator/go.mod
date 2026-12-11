@@ -14,6 +14,7 @@ require (
 	github.com/onsi/gomega v1.36.1
 	github.com/samber/lo v1.53.0
 	gocloud.dev v0.47.0
+	golang.org/x/mod v0.38.0
 	golang.org/x/oauth2 v0.36.0
 	golang.org/x/sync v0.22.0
 	google.golang.org/api v0.297.0

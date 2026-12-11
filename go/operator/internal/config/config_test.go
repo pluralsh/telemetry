@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -697,6 +698,10 @@ func TestRenderPseudoFSConfig(t *testing.T) {
 		"inline_threshold_bytes: 4096",
 		"grep_concurrency: 16",
 		"max_scanned_entries: 5000",
+		"default_tree_depth: 32",
+		"max_tree_depth: 256",
+		"default_tree_results: 1000",
+		"max_tree_results: 10000",
 		"default_glob_results: 1000",
 		"max_grep_file_size_bytes: 67108864",
 		"max_grep_seconds: 30",
@@ -712,6 +717,111 @@ func TestRenderPseudoFSConfig(t *testing.T) {
 	}
 	if result.Hash == "" {
 		t.Fatal("hash was not generated")
+	}
+}
+
+func TestRenderPseudoFSTreeSearchVersions(t *testing.T) {
+	const lastPreTreeVersion = "0.3.40"
+	tests := []struct {
+		name     string
+		version  string
+		imageTag string
+		wantTree bool
+	}{
+		{name: "version 0.3.39", version: "0.3.39"},
+		{name: "version 0.3.40", version: lastPreTreeVersion},
+		{name: "old image tag", imageTag: "v" + lastPreTreeVersion},
+		{name: "prerelease before Tree support", version: "v0.3.41-rc.1"},
+		{name: "first supported version", version: "0.3.41", wantTree: true},
+		{name: "non-semver image tag", imageTag: "pr-79", wantTree: true},
+		{name: "version takes precedence over image tag", version: lastPreTreeVersion, imageTag: "latest"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pseudofs := &telemetryv1alpha1.PseudoFS{Spec: telemetryv1alpha1.PseudoFSSpec{
+				Version: tt.version,
+				Image:   telemetryv1alpha1.ImageSpec{Tag: tt.imageTag},
+			}}
+			result, err := Render(Input{PseudoFS: pseudofs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rendered := string(result.Data[PseudoFSKey])
+			for _, key := range []string{"default_tree_depth:", "max_tree_depth:", "default_tree_results:", "max_tree_results:"} {
+				if strings.Contains(rendered, key) != tt.wantTree {
+					t.Errorf("presence of %q in rendered PseudoFS config, want %t:\n%s", key, tt.wantTree, rendered)
+				}
+			}
+			for _, expected := range []string{"default_glob_results: 1000", "max_glob_results: 10000", "default_grep_matches: 100", "max_grep_matches: 1000"} {
+				if !strings.Contains(rendered, expected) {
+					t.Errorf("rendered PseudoFS config missing %q:\n%s", expected, rendered)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderPseudoFSRejectsTreeSettingsOnOldImage(t *testing.T) {
+	const lastPreTreeVersion = "0.3.40"
+	pseudofs := &telemetryv1alpha1.PseudoFS{Spec: telemetryv1alpha1.PseudoFSSpec{
+		Version: lastPreTreeVersion,
+		Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: telemetryv1alpha1.PseudoFSSearchSpec{
+			DefaultTreeDepth: lo.ToPtr(int64(32)),
+		}},
+	}}
+	_, err := Render(Input{PseudoFS: pseudofs})
+	if err == nil || !strings.Contains(err.Error(), "v0.3.41") || !strings.Contains(err.Error(), "unset the Tree search fields") {
+		t.Fatalf("expected an error with upgrade and unset instructions, got %v", err)
+	}
+}
+
+func TestRenderPseudoFSRejectsOversizedSearchLimits(t *testing.T) {
+	oversized := lo.ToPtr(int64(math.MaxUint32) + 1)
+	tests := map[string]telemetryv1alpha1.PseudoFSSearchSpec{
+		"defaultTreeDepth":    {DefaultTreeDepth: oversized},
+		"maxTreeDepth":        {MaxTreeDepth: oversized},
+		"defaultTreeResults":  {DefaultTreeResults: oversized},
+		"maxTreeResults":      {MaxTreeResults: oversized},
+		"defaultGlobResults":  {DefaultGlobResults: oversized},
+		"maxGlobResults":      {MaxGlobResults: oversized},
+		"defaultGrepMatches":  {DefaultGrepMatches: oversized},
+		"maxGrepMatches":      {MaxGrepMatches: oversized},
+		"maxGrepContextLines": {MaxGrepContextLines: oversized},
+	}
+	for field, search := range tests {
+		t.Run(field, func(t *testing.T) {
+			pseudofs := &telemetryv1alpha1.PseudoFS{Spec: telemetryv1alpha1.PseudoFSSpec{
+				Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: search},
+			}}
+			_, err := Render(Input{PseudoFS: pseudofs})
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("search %s %d must be between 0 and %d", field, *oversized, math.MaxUint32)) {
+				t.Fatalf("expected an out-of-range error for %s, got %v", field, err)
+			}
+		})
+	}
+}
+
+func TestRenderPseudoFSTreeSearchAcceptsMaxUint32(t *testing.T) {
+	maxLimit := lo.ToPtr(int64(math.MaxUint32))
+	pseudofs := &telemetryv1alpha1.PseudoFS{Spec: telemetryv1alpha1.PseudoFSSpec{
+		Version: "0.3.41",
+		Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: telemetryv1alpha1.PseudoFSSearchSpec{
+			DefaultTreeDepth:   maxLimit,
+			MaxTreeDepth:       maxLimit,
+			DefaultTreeResults: maxLimit,
+			MaxTreeResults:     maxLimit,
+		}},
+	}}
+	result, err := Render(Input{PseudoFS: pseudofs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := string(result.Data[PseudoFSKey])
+	for _, key := range []string{"default_tree_depth", "max_tree_depth", "default_tree_results", "max_tree_results"} {
+		expected := fmt.Sprintf("%s: %d\n", key, *maxLimit)
+		if !strings.Contains(rendered, expected) {
+			t.Errorf("rendered PseudoFS config missing %q:\n%s", expected, rendered)
+		}
 	}
 }
 
@@ -757,6 +867,11 @@ func TestRenderPseudoFSRejectsUnsatisfiableLimits(t *testing.T) {
 		"search default exceeds implicit max": {
 			Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: telemetryv1alpha1.PseudoFSSearchSpec{
 				DefaultGlobResults: lo.ToPtr(int64(20000)),
+			}},
+		},
+		"search tree default exceeds implicit max": {
+			Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: telemetryv1alpha1.PseudoFSSearchSpec{
+				DefaultTreeResults: lo.ToPtr(int64(20000)),
 			}},
 		},
 	}

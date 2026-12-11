@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::config::BlobConfig;
-use crate::search::{GlobOptions, GrepOptions};
+use crate::search::{GlobOptions, GrepOptions, TreeOptions};
 use common::storage::config::{LocalObjectStoreConfig, SlateDbStorageConfig};
 use tempfile::TempDir;
 
@@ -884,6 +884,106 @@ async fn tree(fs: &PseudoFs) {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn tree_streams_descendants_depth_first() {
+    let Harness { fs, _dir, .. } = harness().await;
+    tree(&fs).await;
+
+    let children = collect(
+        fs.tree(
+            TENANT,
+            "/dir",
+            TreeOptions {
+                max_depth: 1,
+                max_scanned_entries: 4,
+                ..TreeOptions::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(children, fs.iterdir(TENANT, "/dir").await.unwrap());
+
+    let entries = collect(
+        fs.tree(TENANT, "dir/./", TreeOptions::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/dir/a.txt",
+            "/dir/bin.dat",
+            "/dir/sub",
+            "/dir/sub/subfolder",
+            "/dir/sub/subfolder/b.txt",
+            "/dir/x",
+            "/dir/x/notsub",
+            "/dir/x/notsub/d.txt",
+            "/dir/x/y",
+            "/dir/x/y/subfolder",
+            "/dir/x/y/subfolder/c.md",
+        ]
+    );
+    assert_eq!(entries[2].kind, FileKind::Directory);
+    assert_eq!(entries[4].kind, FileKind::File);
+    assert_eq!(entries[4].name, "b.txt");
+}
+
+#[tokio::test]
+async fn tree_honors_budgets_and_requires_a_directory() {
+    let Harness { fs, _dir, .. } = harness().await;
+    tree(&fs).await;
+
+    let options = TreeOptions {
+        max_results: 2,
+        max_scanned_entries: 2,
+        ..TreeOptions::default()
+    };
+    let entries = collect(fs.tree(TENANT, "/dir", options.clone()).await.unwrap()).await;
+    assert_eq!(entries.len(), 2);
+
+    let mut entries = fs
+        .tree(
+            TENANT,
+            "/dir",
+            TreeOptions {
+                max_results: 3,
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(entries.recv().await.unwrap().unwrap().path, "/dir/a.txt");
+    assert_eq!(entries.recv().await.unwrap().unwrap().path, "/dir/bin.dat");
+    assert!(matches!(
+        entries.recv().await,
+        Some(Err(Error::ResourceExhausted(_)))
+    ));
+    assert!(entries.recv().await.is_none());
+
+    assert!(matches!(
+        fs.tree(TENANT, "/dir/a.txt", TreeOptions::default()).await,
+        Err(Error::NotDirectory(path)) if path == "/dir/a.txt"
+    ));
+    assert!(matches!(
+        fs.tree(TENANT, "/dir/missing", TreeOptions::default()).await,
+        Err(Error::NotFound(path)) if path == "/dir/missing"
+    ));
+    assert!(
+        collect(
+            fs.tree("tenant-b", "/", TreeOptions::default())
+                .await
+                .unwrap()
+        )
+        .await
+        .is_empty()
+    );
 }
 
 #[tokio::test]

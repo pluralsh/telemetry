@@ -12,10 +12,10 @@ use proto::pseudofs::v1::{
     BoolResponse, BytesResponse, DirectoryEntry, Empty, ErrorDetail, FileChunk, FileHandle,
     FileKind, GlobRequest, GrepLine, GrepMatch, GrepRequest, MkdirRequest, MutationPathRequest,
     OpenRequest, PathRequest, PathResponse, RenameRequest, StatResponse, StreamFileRequest,
-    TextResponse, WriteBytesRequest, WriteFileRequest, WriteResponse, WriteTextRequest,
-    write_file_request,
+    TextResponse, TreeRequest, WriteBytesRequest, WriteFileRequest, WriteResponse,
+    WriteTextRequest, write_file_request,
 };
-use pseudofs::{Durability, Error, GlobOptions, GrepOptions, PseudoFs};
+use pseudofs::{Durability, Error, GlobOptions, GrepOptions, PseudoFs, TreeOptions};
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::config::SearchLimits;
@@ -66,6 +66,7 @@ type GrepStream = Pin<Box<dyn Stream<Item = Result<GrepMatch, Status>> + Send + 
 impl PseudoFsApi for Service {
     type StreamFileStream = FileStream;
     type IterdirStream = DirectoryStream;
+    type TreeStream = DirectoryStream;
     type GlobStream = DirectoryStream;
     type GrepStream = GrepStream;
 
@@ -306,6 +307,34 @@ impl PseudoFsApi for Service {
         let entries = self
             .fs
             .stream_dir(&request.tenant, &request.path)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(directory_stream(entries)))
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn tree(
+        &self,
+        request: Request<TreeRequest>,
+    ) -> Result<Response<Self::TreeStream>, Status> {
+        let request = request.into_inner();
+        let search = &self.search;
+        let options = TreeOptions {
+            max_depth: limit(
+                request.max_depth.into(),
+                search.default_tree_depth.into(),
+                search.max_tree_depth.into(),
+            ) as usize,
+            max_results: limit(
+                request.max_results.into(),
+                search.default_tree_results.into(),
+                search.max_tree_results.into(),
+            ) as usize,
+            max_scanned_entries: search.max_scanned_entries as usize,
+        };
+        let entries = self
+            .fs
+            .tree(&request.tenant, &request.path, options)
             .await
             .map_err(status)?;
         Ok(Response::new(directory_stream(entries)))
@@ -596,6 +625,7 @@ fn status(error: Error) -> Status {
 #[cfg(test)]
 mod tests {
     use common::storage::config::StorageConfig;
+    use futures::TryStreamExt;
     use proto::pseudofs::v1::pseudo_fs_client::PseudoFsClient;
     use proto::pseudofs::v1::{
         GlobRequest, GrepRequest, PathRequest, StreamFileRequest, WriteBytesRequest,
@@ -630,6 +660,10 @@ mod tests {
         .await
         .unwrap();
         let search = SearchLimits {
+            default_tree_results: 3,
+            max_tree_results: 5,
+            default_tree_depth: 1,
+            max_tree_depth: 2,
             default_glob_results: 2,
             max_glob_results: 3,
             ..SearchLimits::default()
@@ -922,6 +956,104 @@ mod tests {
             ErrorDetail::decode(error.details()).unwrap().kind,
             "invalid_pattern"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streams_tree_over_grpc() {
+        const TENANT: &str = "tenant-a";
+        let TestServer {
+            endpoint,
+            handle: server,
+            _dir,
+        } = test_server(512).await;
+        let mut client = PseudoFsClient::connect(endpoint).await.unwrap();
+        for path in [
+            "/dir/a/inner/deep",
+            "/dir/a/leaf",
+            "/dir/b",
+            "/dir/c",
+            "/dir/d",
+        ] {
+            client
+                .write_text(WriteTextRequest {
+                    path: path.to_owned(),
+                    value: "text".to_owned(),
+                    tenant: TENANT.to_owned(),
+                    ..WriteTextRequest::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        let request = |max_depth, max_results| TreeRequest {
+            tenant: TENANT.to_owned(),
+            path: "/dir".to_owned(),
+            max_depth,
+            max_results,
+        };
+        let children: Vec<_> = client
+            .iterdir(PathRequest {
+                path: "/dir".to_owned(),
+                tenant: TENANT.to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 4);
+        let listed: Vec<_> = client
+            .tree(request(1, 100))
+            .await
+            .unwrap()
+            .into_inner()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, children);
+
+        let defaults: Vec<_> = client
+            .tree(request(0, 0))
+            .await
+            .unwrap()
+            .into_inner()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(defaults, children[..3]);
+
+        let paths: Vec<_> = client
+            .tree(request(100, 100))
+            .await
+            .unwrap()
+            .into_inner()
+            .map_ok(|entry| entry.path)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            paths,
+            ["/dir/a", "/dir/a/inner", "/dir/a/leaf", "/dir/b", "/dir/c"]
+        );
+
+        for (path, code, kind) in [
+            ("/dir/b", Code::FailedPrecondition, "not_directory"),
+            ("/missing", Code::NotFound, "not_found"),
+        ] {
+            let error = client
+                .tree(TreeRequest {
+                    path: path.to_owned(),
+                    ..request(0, 0)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), code);
+            let detail = ErrorDetail::decode(error.details()).unwrap();
+            assert_eq!(detail.kind, kind);
+            assert_eq!(detail.path, path);
+        }
         server.abort();
     }
 }

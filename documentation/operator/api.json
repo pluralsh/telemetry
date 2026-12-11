@@ -3060,6 +3060,14 @@
               "name": "search",
               "rules": [
                 {
+                  "message": "defaultTreeDepth must not exceed maxTreeDepth",
+                  "rule": "!has(self.defaultTreeDepth) || !has(self.maxTreeDepth) || self.defaultTreeDepth \u003c= self.maxTreeDepth"
+                },
+                {
+                  "message": "defaultTreeResults must not exceed maxTreeResults",
+                  "rule": "!has(self.defaultTreeResults) || !has(self.maxTreeResults) || self.defaultTreeResults \u003c= self.maxTreeResults"
+                },
+                {
                   "message": "defaultGlobResults must not exceed maxGlobResults",
                   "rule": "!has(self.defaultGlobResults) || !has(self.maxGlobResults) || self.defaultGlobResults \u003c= self.maxGlobResults"
                 },
@@ -3092,9 +3100,53 @@
           "appearsIn": [
             "PseudoFSConfigSpec"
           ],
-          "doc": "PseudoFSSearchSpec bounds Glob and Grep requests. Requests that leave a\nlimit unset use its default; larger requested values are capped.",
+          "doc": "PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a\nlimit unset use its default; larger requested values are capped.\nThe operator applies Tree defaults when the PseudoFS image supports Tree.",
           "enumValues": [],
           "fields": [
+            {
+              "default": "",
+              "doc": "DefaultTreeDepth defaults to 32 on images that support Tree.",
+              "name": "defaultTreeDepth",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Maximum: 4.294967295e+09",
+                "Minimum: 1"
+              ]
+            },
+            {
+              "default": "",
+              "doc": "MaxTreeDepth defaults to 256 on images that support Tree.",
+              "name": "maxTreeDepth",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Maximum: 4.294967295e+09",
+                "Minimum: 1"
+              ]
+            },
+            {
+              "default": "",
+              "doc": "DefaultTreeResults defaults to 1000 on images that support Tree.",
+              "name": "defaultTreeResults",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Maximum: 4.294967295e+09",
+                "Minimum: 1"
+              ]
+            },
+            {
+              "default": "",
+              "doc": "MaxTreeResults defaults to 10000 on images that support Tree.",
+              "name": "maxTreeResults",
+              "rules": [],
+              "type": "integer",
+              "validation": [
+                "Maximum: 4.294967295e+09",
+                "Minimum: 1"
+              ]
+            },
             {
               "default": "1000",
               "doc": "",
@@ -3177,7 +3229,7 @@
             },
             {
               "default": "1000000",
-              "doc": "MaxScannedEntries is how many directory entries one Glob or Grep walk\nmay read before failing with RESOURCE_EXHAUSTED.",
+              "doc": "MaxScannedEntries is how many directory entries one Tree, Glob, or Grep\nwalk may read before failing with RESOURCE_EXHAUSTED.",
               "name": "maxScannedEntries",
               "rules": [],
               "type": "integer",
@@ -3200,6 +3252,14 @@
           "name": "PseudoFSSearchSpec",
           "resource": {},
           "rules": [
+            {
+              "message": "defaultTreeDepth must not exceed maxTreeDepth",
+              "rule": "!has(self.defaultTreeDepth) || !has(self.maxTreeDepth) || self.defaultTreeDepth \u003c= self.maxTreeDepth"
+            },
+            {
+              "message": "defaultTreeResults must not exceed maxTreeResults",
+              "rule": "!has(self.defaultTreeResults) || !has(self.maxTreeResults) || self.defaultTreeResults \u003c= self.maxTreeResults"
+            },
             {
               "message": "defaultGlobResults must not exceed maxGlobResults",
               "rule": "!has(self.defaultGlobResults) || !has(self.maxGlobResults) || self.defaultGlobResults \u003c= self.maxGlobResults"

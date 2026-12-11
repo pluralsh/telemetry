@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Path globbing and content search over a tenant filesystem snapshot.
+//! Directory traversal, path globbing, and content search over a tenant filesystem snapshot.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -158,6 +158,27 @@ const BINARY_SIGNATURES: &[&[u8]] = &[
     b"wOFF",
     b"wOF2",
 ];
+
+#[derive(Clone, Debug)]
+pub struct TreeOptions {
+    /// Maximum depth below the requested directory. Its children are at depth 1.
+    pub max_depth: usize,
+    /// Stop after streaming this many descendants.
+    pub max_results: usize,
+    /// Fail with [`Error::ResourceExhausted`] if the walk reads more than this
+    /// many directory entries.
+    pub max_scanned_entries: usize,
+}
+
+impl Default for TreeOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: 32,
+            max_results: 1000,
+            max_scanned_entries: 1_000_000,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GlobOptions {
@@ -361,6 +382,35 @@ struct Found {
 }
 
 impl PseudoFs {
+    /// Streams descendants of a directory in depth-first order from a single
+    /// snapshot. The requested directory is at depth 0 and is never emitted.
+    pub async fn tree(
+        &self,
+        tenant: &str,
+        path: &str,
+        options: TreeOptions,
+    ) -> Result<mpsc::Receiver<Result<DirectoryEntry>>> {
+        let path = normalize_path(path)?;
+        let scope = self.ensure_tenant(tenant).await?;
+        let snapshot = self.inner.storage.snapshot().await?;
+        let root = self
+            .resolve_from(snapshot.as_ref(), tenant, scope, &path)
+            .await?;
+        if root.kind != FileKind::Directory {
+            return Err(Error::NotDirectory(path));
+        }
+
+        let (sender, receiver) = mpsc::channel(32);
+        tokio::spawn(async move {
+            if let Err(error) =
+                walk_tree(snapshot.as_ref(), scope, root.id, path, options, &sender).await
+            {
+                let _ = sender.send(Err(error)).await;
+            }
+        });
+        Ok(receiver)
+    }
+
     /// Streams entries whose paths match `pattern`, walking only directories
     /// the pattern can still match. Directories whose remaining pattern
     /// component is a literal are probed by key rather than listed. Stops
@@ -777,12 +827,64 @@ impl WalkBudget {
         self.scanned += 1;
         if self.scanned > self.max_scanned {
             return Err(Error::ResourceExhausted(format!(
-                "pattern walk read more than {} directory entries; narrow the pattern",
+                "walk read more than {} directory entries; narrow the path or pattern",
                 self.max_scanned
             )));
         }
         Ok(())
     }
+}
+
+async fn walk_tree(
+    snapshot: &dyn StorageSnapshot,
+    scope: TenantScope,
+    root: Uuid,
+    path: String,
+    options: TreeOptions,
+    sender: &mpsc::Sender<Result<DirectoryEntry>>,
+) -> Result<()> {
+    if options.max_depth == 0 {
+        return Ok(());
+    }
+    let mut budget = WalkBudget {
+        scanned: 0,
+        max_scanned: options.max_scanned_entries,
+    };
+    let mut remaining = options.max_results;
+    let mut stack = Vec::new();
+    let mut next_directory = Some((root, path));
+    while remaining > 0 && !sender.is_closed() {
+        if let Some((id, path)) = next_directory.take() {
+            let iter = snapshot
+                .scan_prefix_iter(directory_prefix(scope, id), BytesRange::unbounded(), None)
+                .await?;
+            stack.push((path, iter));
+        }
+        let depth = stack.len();
+        let Some((path, iter)) = stack.last_mut() else {
+            break;
+        };
+        let Some(record) = iter.next().await? else {
+            stack.pop();
+            continue;
+        };
+        budget.record()?;
+        let child = decode_child(&record, scope)?;
+        let path = join_path(path, &child.name);
+        if child.kind == FileKind::Directory && depth < options.max_depth {
+            next_directory = Some((child.id, path.clone()));
+        }
+        let entry = DirectoryEntry {
+            path,
+            name: child.name,
+            kind: child.kind,
+        };
+        if sender.send(Ok(entry)).await.is_err() {
+            break;
+        }
+        remaining -= 1;
+    }
+    Ok(())
 }
 
 /// Lists one directory, sending matches. Returns the subdirectories still

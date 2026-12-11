@@ -90,6 +90,12 @@ SCHEMAS: dict[str, dict[str, Field]] = {
         "offset": (3, "uint64", ""),
         "length": (4, "uint64", "optional"),
     },
+    "TreeRequest": {
+        "tenant": (1, "string", ""),
+        "path": (2, "string", ""),
+        "max_depth": (3, "uint32", ""),
+        "max_results": (4, "uint32", ""),
+    },
     "GlobRequest": {
         "tenant": (1, "string", ""),
         "pattern": (2, "string", ""),

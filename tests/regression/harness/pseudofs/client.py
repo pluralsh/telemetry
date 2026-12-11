@@ -353,6 +353,20 @@ class Client:
         )
         return self._entries(stream, "entries")
 
+    def op_tree(self, op: dict[str, Any]) -> dict[str, Any]:
+        stream = self._stream(
+            "Tree",
+            "TreeRequest",
+            "DirectoryEntry",
+            {
+                "tenant": op["tenant"],
+                "path": op["path"],
+                "max_depth": op.get("max_depth", 0),
+                "max_results": op.get("max_results", 0),
+            },
+        )
+        return self._entries(stream, "entries")
+
     def op_glob(self, op: dict[str, Any]) -> dict[str, Any]:
         stream = self._stream(
             "Glob",
