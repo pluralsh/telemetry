@@ -602,10 +602,15 @@ impl ShardedLogs {
     /// Indexes the blocks of objects written before block indexes in every
     /// shard opened for writing; see [`LogDb::index_blocks`].
     pub async fn index_blocks(&self) -> Result<usize> {
-        let mut indexed = 0;
+        let (mut indexed, mut pending) = (0, 0);
         for database in self.shards.databases().await {
-            indexed += database.index_blocks().await?;
+            let pass = database.index_blocks_pass().await?;
+            indexed += pass.indexed;
+            pending += pass.pending;
         }
+        // Segments of every shard that may still hold objects to index;
+        // zero once the backlog is worked off.
+        ::metrics::gauge!("logs_block_index_pending_segments").set(pending as f64);
         Ok(indexed)
     }
 
