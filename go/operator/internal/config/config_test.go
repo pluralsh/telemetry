@@ -721,6 +721,7 @@ func TestRenderPseudoFSConfig(t *testing.T) {
 }
 
 func TestRenderPseudoFSTreeSearchVersions(t *testing.T) {
+	const lastPreTreeVersion = "0.3.40"
 	tests := []struct {
 		name     string
 		version  string
@@ -728,12 +729,12 @@ func TestRenderPseudoFSTreeSearchVersions(t *testing.T) {
 		wantTree bool
 	}{
 		{name: "version 0.3.39", version: "0.3.39"},
-		{name: "version 0.3.40", version: "0.3.40"},
-		{name: "old image tag", imageTag: "v0.3.40"},
+		{name: "version 0.3.40", version: lastPreTreeVersion},
+		{name: "old image tag", imageTag: "v" + lastPreTreeVersion},
 		{name: "prerelease before Tree support", version: "v0.3.41-rc.1"},
 		{name: "first supported version", version: "0.3.41", wantTree: true},
 		{name: "non-semver image tag", imageTag: "pr-79", wantTree: true},
-		{name: "version takes precedence over image tag", version: "0.3.40", imageTag: "latest"},
+		{name: "version takes precedence over image tag", version: lastPreTreeVersion, imageTag: "latest"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -761,8 +762,9 @@ func TestRenderPseudoFSTreeSearchVersions(t *testing.T) {
 }
 
 func TestRenderPseudoFSRejectsTreeSettingsOnOldImage(t *testing.T) {
+	const lastPreTreeVersion = "0.3.40"
 	pseudofs := &telemetryv1alpha1.PseudoFS{Spec: telemetryv1alpha1.PseudoFSSpec{
-		Version: "0.3.40",
+		Version: lastPreTreeVersion,
 		Config: telemetryv1alpha1.PseudoFSConfigSpec{Search: telemetryv1alpha1.PseudoFSSearchSpec{
 			DefaultTreeDepth: lo.ToPtr(int64(32)),
 		}},

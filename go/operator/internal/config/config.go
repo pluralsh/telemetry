@@ -282,7 +282,7 @@ func renderPseudoFSSearchConfig(spec telemetryv1alpha1.PseudoFSSearchSpec, versi
 	normalizedVersion := "v" + strings.TrimPrefix(version, "v")
 	if semver.IsValid(normalizedVersion) && semver.Compare(normalizedVersion, pseudoFSTreeMinVersion) < 0 {
 		if spec.DefaultTreeDepth != nil || spec.MaxTreeDepth != nil || spec.DefaultTreeResults != nil || spec.MaxTreeResults != nil {
-			return renderPseudoFSSearch{}, fmt.Errorf("Tree search settings require PseudoFS %s or newer. Upgrade from %q or unset the Tree search fields", pseudoFSTreeMinVersion, version)
+			return renderPseudoFSSearch{}, fmt.Errorf("tree search settings require PseudoFS %s or newer; upgrade from %q or unset the Tree search fields", pseudoFSTreeMinVersion, version)
 		}
 	} else {
 		search.DefaultTreeDepth = lo.ToPtr(int64Value(spec.DefaultTreeDepth, 32))
