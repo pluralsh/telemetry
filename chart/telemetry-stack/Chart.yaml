@@ -3,8 +3,8 @@ name: telemetry-stack
 description: >-
   Plural Telemetry metrics, logs, traces, vector, bucket cleaner, and namespace
   authentication resources
-appVersion: 0.3.41
-version: 0.1.54
+appVersion: 0.3.42
+version: 0.1.55
 sources:
   - https://github.com/pluralsh/telemetry
 type: application
