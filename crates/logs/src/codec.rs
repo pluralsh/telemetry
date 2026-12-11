@@ -23,6 +23,8 @@ const OBJECT_FORMAT: u8 = 1;
 const HAS_EXPIRY: u8 = 1;
 /// Leading byte of forward-label values.
 const LABELS_FORMAT: u8 = 1;
+/// Leading byte of block-index values.
+const BLOCK_INDEX_FORMAT: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -46,6 +48,8 @@ pub(crate) enum RecordType {
     Summary = 15,
     /// Present when some of a segment's rows are not in its search index.
     SearchUnindexed = 16,
+    /// Per-block time bounds of an object's long runs; see [`block_index_key`].
+    BlockIndex = 17,
 }
 
 /// Records under the [`RecordType::Summary`] prefix.
@@ -145,6 +149,80 @@ pub(crate) struct ObjectRun {
     /// The leaves whose rows the run concatenates, in order. Empty in a
     /// level-0 object, whose runs are their own single leaf.
     pub leaves: Vec<Leaf>,
+}
+
+/// Rows by [`crate::level::code`]: slot 0 holds rows without a level, slot `i`
+/// those of level `i`.
+pub(crate) const LEVEL_SLOTS: usize = crate::level::LEVELS.len() + 1;
+
+/// The block's rows are in nondecreasing timestamp order.
+pub(crate) const BLOCK_SORTED: u8 = 1;
+/// Some row has `__error__` structured metadata.
+pub(crate) const BLOCK_ERROR: u8 = 2;
+/// No row has structured metadata other than `detected_level`.
+pub(crate) const BLOCK_PLAIN: u8 = 4;
+/// Every row's level has a code, and `levels` counts them.
+pub(crate) const BLOCK_LEVELS: u8 = 8;
+const BLOCK_FLAGS: u8 = BLOCK_SORTED | BLOCK_ERROR | BLOCK_PLAIN | BLOCK_LEVELS;
+
+/// What can be said of a block without reading it: the time range of its rows,
+/// their count, the total length of their lines, a few properties of the
+/// rows, and how many have each `detected_level`. Written when the block is
+/// encoded, so no read of the block is needed for it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BlockBound {
+    pub min_timestamp_ns: i64,
+    pub max_timestamp_ns: i64,
+    pub rows: u32,
+    pub line_bytes: u32,
+    /// `BLOCK_*` bits.
+    pub flags: u8,
+    /// Rows by level; all zero unless `flags` has [`BLOCK_LEVELS`].
+    pub levels: [u32; LEVEL_SLOTS],
+    /// The total length of the lines of the rows of each level, likewise.
+    pub level_bytes: [u32; LEVEL_SLOTS],
+}
+
+impl BlockBound {
+    #[cfg(test)]
+    pub(crate) fn sorted(&self) -> bool {
+        self.flags & BLOCK_SORTED != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_metadata(&self) -> bool {
+        self.flags & BLOCK_ERROR != 0
+    }
+
+    /// Whether no row has structured metadata but `detected_level`.
+    #[cfg(test)]
+    pub(crate) fn plain(&self) -> bool {
+        self.flags & BLOCK_PLAIN != 0
+    }
+
+    pub(crate) fn levels_counted(&self) -> bool {
+        self.flags & BLOCK_LEVELS != 0
+    }
+}
+
+/// The [`BlockBound`]s of every block of every run of one object, by stream.
+/// A run's min and max timestamps span every block, so a read that follows
+/// rows in time order, or counts them in windows, cannot tell from them which
+/// blocks it needs; these can, without reading the blocks.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BlockIndex {
+    /// Ordered by strictly increasing stream ID.
+    pub runs: Vec<(StreamId, Vec<BlockBound>)>,
+}
+
+impl BlockIndex {
+    /// The bounds of `stream_id`'s blocks, in block order.
+    pub(crate) fn run(&self, stream_id: StreamId) -> Option<&[BlockBound]> {
+        self.runs
+            .binary_search_by_key(&stream_id, |(id, _)| *id)
+            .ok()
+            .map(|index| self.runs[index].1.as_slice())
+    }
 }
 
 /// Directory of one object, read by compaction and by full-text queries
@@ -566,6 +644,25 @@ pub(crate) fn tombstone_prefix(namespace: &Namespace, segment: SegmentId) -> Byt
 
 pub(crate) fn decode_tombstone_key(bytes: &[u8]) -> Result<ObjectRef> {
     decode_object_key(bytes, RecordType::ObjectTombstone)
+}
+
+/// Key of an object's [`BlockIndex`], which exists only for objects written
+/// after it was introduced, or backfilled; an object without one is read by
+/// whole runs.
+pub(crate) fn block_index_key(
+    namespace: &Namespace,
+    segment: SegmentId,
+    object: ObjectRef,
+) -> Bytes {
+    object_key(namespace, segment, RecordType::BlockIndex, object).freeze()
+}
+
+pub(crate) fn block_index_prefix(namespace: &Namespace, segment: SegmentId) -> Bytes {
+    record_prefix(namespace, segment, RecordType::BlockIndex).freeze()
+}
+
+pub(crate) fn decode_block_index_key(bytes: &[u8]) -> Result<ObjectRef> {
+    decode_object_key(bytes, RecordType::BlockIndex)
 }
 
 /// Tombstone value: the deletion deadline and the object's block count.
@@ -1113,6 +1210,177 @@ pub(crate) fn decode_object(bytes: &[u8]) -> Result<StoredObject> {
     })
 }
 
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// Runs must be ordered by strictly increasing stream ID and hold blocks;
+/// IDs are delta-encoded, as are the blocks' first timestamps.
+pub(crate) fn encode_block_bounds(index: &BlockIndex) -> Result<Bytes> {
+    let blocks = index.runs.iter().map(|(_, run)| run.len()).sum::<usize>();
+    let mut bytes = BytesMut::with_capacity(8 + index.runs.len() * 4 + blocks * 8);
+    bytes.put_u8(BLOCK_INDEX_FORMAT);
+    var_u32::serialize(value_len(index.runs.len())?, &mut bytes);
+    let mut previous_stream: Option<StreamId> = None;
+    for (stream_id, run) in &index.runs {
+        let delta = match previous_stream {
+            None => *stream_id,
+            Some(previous) if *stream_id > previous => *stream_id - previous,
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "block index runs must be ordered by stream".to_owned(),
+                ));
+            }
+        };
+        previous_stream = Some(*stream_id);
+        if run.is_empty() {
+            return Err(Error::Invalid("block index run has no blocks".to_owned()));
+        }
+        var_u32::serialize(delta, &mut bytes);
+        var_u32::serialize(value_len(run.len())?, &mut bytes);
+        let mut previous_min = 0i64;
+        for block in run {
+            if block.max_timestamp_ns < block.min_timestamp_ns {
+                return Err(Error::Invalid(
+                    "block max timestamp precedes min timestamp".to_owned(),
+                ));
+            }
+            var_u64::serialize(
+                zigzag(block.min_timestamp_ns.wrapping_sub(previous_min)),
+                &mut bytes,
+            );
+            previous_min = block.min_timestamp_ns;
+            var_u64::serialize(
+                block.max_timestamp_ns.abs_diff(block.min_timestamp_ns),
+                &mut bytes,
+            );
+            var_u32::serialize(block.rows, &mut bytes);
+            var_u32::serialize(block.line_bytes, &mut bytes);
+            if block.flags & !BLOCK_FLAGS != 0 {
+                return Err(Error::Invalid("unknown block flags".to_owned()));
+            }
+            bytes.put_u8(block.flags);
+            if block.levels_counted() {
+                let counted = block.levels.iter().filter(|rows| **rows > 0).count();
+                var_u32::serialize(value_len(counted)?, &mut bytes);
+                for (code, rows) in block.levels.iter().enumerate() {
+                    if *rows > 0 {
+                        bytes.put_u8(code as u8);
+                        var_u32::serialize(*rows, &mut bytes);
+                        var_u32::serialize(block.level_bytes[code], &mut bytes);
+                    }
+                }
+            }
+        }
+    }
+    Ok(bytes.freeze())
+}
+
+pub(crate) fn decode_block_bounds(bytes: &[u8]) -> Result<BlockIndex> {
+    decode_block_bounds_for(bytes, None)
+}
+
+/// [`decode_block_bounds`] of only the runs of `streams`, ascending, when
+/// given: the rest are validated but not kept, so a read of a few streams of
+/// an object holding many does not build the others'.
+pub(crate) fn decode_block_bounds_for(
+    bytes: &[u8],
+    streams: Option<&[StreamId]>,
+) -> Result<BlockIndex> {
+    let mut buf = match bytes.first() {
+        Some(&BLOCK_INDEX_FORMAT) => &bytes[1..],
+        Some(format) => {
+            return Err(Error::Corrupt(format!(
+                "unsupported block index format {format}"
+            )));
+        }
+        None => return Err(Error::Corrupt("empty block index".to_owned())),
+    };
+    let count = var_u32::deserialize(&mut buf)? as usize;
+    let mut runs = Vec::with_capacity(count.min(buf.len() / 4));
+    let mut stream_id = 0u32;
+    for index in 0..count {
+        let delta = var_u32::deserialize(&mut buf)?;
+        stream_id = if index == 0 {
+            delta
+        } else {
+            stream_id
+                .checked_add(delta)
+                .filter(|_| delta > 0)
+                .ok_or_else(|| Error::Corrupt("block index runs are out of order".to_owned()))?
+        };
+        let blocks = var_u32::deserialize(&mut buf)? as usize;
+        if blocks == 0 {
+            return Err(Error::Corrupt("block index run has no blocks".to_owned()));
+        }
+        let keep = streams.is_none_or(|streams| streams.binary_search(&stream_id).is_ok());
+        let mut run = Vec::with_capacity(if keep { blocks.min(buf.len() / 4) } else { 0 });
+        let mut previous_min = 0i64;
+        for _ in 0..blocks {
+            let min_timestamp_ns =
+                previous_min.wrapping_add(unzigzag(var_u64::deserialize(&mut buf)?));
+            previous_min = min_timestamp_ns;
+            let max_timestamp_ns = min_timestamp_ns
+                .checked_add_unsigned(var_u64::deserialize(&mut buf)?)
+                .ok_or_else(|| Error::Corrupt("block max timestamp overflows".to_owned()))?;
+            let rows = var_u32::deserialize(&mut buf)?;
+            let line_bytes = var_u32::deserialize(&mut buf)?;
+            let flags = read_u8(&mut buf)?;
+            if flags & !BLOCK_FLAGS != 0 {
+                return Err(Error::Corrupt(format!("unknown block flags {flags}")));
+            }
+            let mut levels = [0u32; LEVEL_SLOTS];
+            let mut level_bytes = [0u32; LEVEL_SLOTS];
+            if flags & BLOCK_LEVELS != 0 {
+                let counted = var_u32::deserialize(&mut buf)? as usize;
+                let (mut total, mut total_bytes) = (0u32, 0u32);
+                for _ in 0..counted {
+                    let code = read_u8(&mut buf)? as usize;
+                    let count = var_u32::deserialize(&mut buf)?;
+                    let bytes = var_u32::deserialize(&mut buf)?;
+                    if code >= LEVEL_SLOTS || count == 0 || levels[code] != 0 {
+                        return Err(Error::Corrupt("block levels are invalid".to_owned()));
+                    }
+                    levels[code] = count;
+                    level_bytes[code] = bytes;
+                    total = total
+                        .checked_add(count)
+                        .ok_or_else(|| Error::Corrupt("block levels overflow".to_owned()))?;
+                    total_bytes = total_bytes
+                        .checked_add(bytes)
+                        .ok_or_else(|| Error::Corrupt("block levels overflow".to_owned()))?;
+                }
+                if total != rows || total_bytes != line_bytes {
+                    return Err(Error::Corrupt(
+                        "block levels do not sum to its rows and lines".to_owned(),
+                    ));
+                }
+            }
+            if !keep {
+                continue;
+            }
+            run.push(BlockBound {
+                min_timestamp_ns,
+                max_timestamp_ns,
+                rows,
+                line_bytes,
+                flags,
+                levels,
+                level_bytes,
+            });
+        }
+        if keep {
+            runs.push((stream_id, run));
+        }
+    }
+    ensure_consumed(buf, "block index")?;
+    Ok(BlockIndex { runs })
+}
+
 fn object_body<'a>(bytes: &'a [u8], what: &str) -> Result<&'a [u8]> {
     match bytes.first() {
         Some(&OBJECT_FORMAT) => Ok(&bytes[1..]),
@@ -1293,6 +1561,7 @@ fn parse_record_prefix(bytes: &[u8]) -> Result<(Namespace, SegmentId, RecordType
         14 => RecordType::ObjectDirectory,
         15 => RecordType::Summary,
         16 => RecordType::SearchUnindexed,
+        17 => RecordType::BlockIndex,
         value => return Err(Error::Corrupt(format!("unknown record type {value}"))),
     };
     Ok((namespace, segment, record_type, scope_len + 1))
@@ -1669,5 +1938,296 @@ mod tests {
         assert!(error.to_string().contains("unsupported run format"));
         let error = decode_object(&[]).unwrap_err();
         assert!(error.to_string().contains("empty object directory"));
+    }
+}
+
+#[cfg(test)]
+mod block_index_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn bound(min: i64, span: u64, rows: u32, line_bytes: u32) -> BlockBound {
+        BlockBound {
+            min_timestamp_ns: min,
+            max_timestamp_ns: min.checked_add_unsigned(span).unwrap(),
+            rows,
+            line_bytes,
+            ..BlockBound::default()
+        }
+    }
+
+    /// A bound whose rows are counted by level: `rows` split over levels 0, 3
+    /// and 8.
+    fn leveled(min: i64, rows: u32) -> BlockBound {
+        let mut levels = [0; LEVEL_SLOTS];
+        levels[0] = rows / 2;
+        levels[3] = rows / 4;
+        levels[8] = rows - levels[0] - levels[3];
+        // 77 bytes of lines, 10 to each counted level but the last.
+        let counted = (0..LEVEL_SLOTS)
+            .filter(|slot| levels[*slot] > 0)
+            .collect::<Vec<_>>();
+        let mut level_bytes = [0; LEVEL_SLOTS];
+        for slot in &counted[..counted.len() - 1] {
+            level_bytes[*slot] = 10;
+        }
+        level_bytes[*counted.last().unwrap()] = 77 - 10 * (counted.len() as u32 - 1);
+        BlockBound {
+            flags: BLOCK_SORTED | BLOCK_PLAIN | BLOCK_LEVELS,
+            levels,
+            level_bytes,
+            ..bound(min, 9, rows, 77)
+        }
+    }
+
+    #[test]
+    fn block_bounds_round_trip() {
+        let index = BlockIndex {
+            runs: vec![
+                (
+                    3,
+                    vec![
+                        bound(100, 5, 256, 9_000),
+                        bound(90, 0, 1, 0),
+                        bound(400, 77, 256, 1),
+                    ],
+                ),
+                (9, vec![bound(i64::MIN, u64::MAX, u32::MAX, u32::MAX)]),
+                (10, vec![bound(i64::MAX, 0, 0, 0), bound(i64::MIN, 0, 2, 2)]),
+            ],
+        };
+        let encoded = encode_block_bounds(&index).unwrap();
+        assert_eq!(encoded[0], BLOCK_INDEX_FORMAT);
+        assert_eq!(decode_block_bounds(&encoded).unwrap(), index);
+        assert_eq!(index.run(9).unwrap().len(), 1);
+        assert!(index.run(4).is_none());
+        assert_eq!(
+            decode_block_bounds(&encode_block_bounds(&BlockIndex::default()).unwrap()).unwrap(),
+            BlockIndex::default()
+        );
+    }
+
+    #[test]
+    fn block_flags_and_levels_round_trip_and_are_checked() {
+        let index = BlockIndex {
+            runs: vec![(
+                4,
+                vec![
+                    leveled(10, 100),
+                    BlockBound {
+                        flags: BLOCK_ERROR,
+                        ..bound(5, 5, 7, 7)
+                    },
+                    leveled(30, 1),
+                ],
+            )],
+        };
+        let encoded = encode_block_bounds(&index).unwrap();
+        assert_eq!(decode_block_bounds(&encoded).unwrap(), index);
+        // Levels are only recorded when counted, and must account for every row.
+        let mut miscounted = leveled(1, 10);
+        miscounted.levels[1] = 1;
+        let mut mismeasured = leveled(1, 10);
+        mismeasured.level_bytes[0] += 1;
+        for wrong in [miscounted, mismeasured] {
+            assert!(
+                decode_block_bounds(
+                    &encode_block_bounds(&BlockIndex {
+                        runs: vec![(1, vec![wrong])]
+                    })
+                    .unwrap()
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            decode_block_bounds(
+                &encode_block_bounds(&BlockIndex {
+                    runs: vec![(1, vec![miscounted])]
+                })
+                .unwrap()
+            )
+            .is_err()
+        );
+        let uncounted = BlockBound {
+            levels: [5; LEVEL_SLOTS],
+            level_bytes: [5; LEVEL_SLOTS],
+            ..bound(1, 1, 9, 9)
+        };
+        let decoded = decode_block_bounds(
+            &encode_block_bounds(&BlockIndex {
+                runs: vec![(1, vec![uncounted])],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.runs[0].1[0].levels, [0; LEVEL_SLOTS]);
+        assert_eq!(decoded.runs[0].1[0].level_bytes, [0; LEVEL_SLOTS]);
+        // A flag no version knows cannot be written or read.
+        let unknown = BlockBound {
+            flags: 64,
+            ..bound(1, 1, 1, 1)
+        };
+        assert!(
+            encode_block_bounds(&BlockIndex {
+                runs: vec![(1, vec![unknown])]
+            })
+            .is_err()
+        );
+        let mut bytes = encode_block_bounds(&BlockIndex {
+            runs: vec![(1, vec![bound(1, 1, 1, 1)])],
+        })
+        .unwrap()
+        .to_vec();
+        let flags_at = bytes.len() - 1;
+        bytes[flags_at] = 64;
+        assert!(decode_block_bounds(&bytes).is_err());
+    }
+
+    #[test]
+    fn malformed_block_bounds_are_rejected() {
+        let valid = encode_block_bounds(&BlockIndex {
+            runs: vec![(1, vec![bound(1, 1, 1, 1), bound(2, 2, 2, 2)])],
+        })
+        .unwrap();
+        // Unknown formats, which a newer writer may use, are errors rather
+        // than misread.
+        let mut unknown = valid.to_vec();
+        unknown[0] = BLOCK_INDEX_FORMAT + 1;
+        assert!(decode_block_bounds(&unknown).is_err());
+        assert!(decode_block_bounds(&[]).is_err());
+        for cut in 1..valid.len() {
+            assert!(decode_block_bounds(&valid[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut trailing = valid.to_vec();
+        trailing.push(0);
+        assert!(decode_block_bounds(&trailing).is_err());
+        // Out-of-order streams and empty runs cannot be written, nor read.
+        assert!(
+            encode_block_bounds(&BlockIndex {
+                runs: vec![(2, vec![bound(0, 0, 1, 1)]), (2, vec![bound(0, 0, 1, 1)])],
+            })
+            .is_err()
+        );
+        assert!(
+            encode_block_bounds(&BlockIndex {
+                runs: vec![(1, Vec::new())],
+            })
+            .is_err()
+        );
+        assert!(decode_block_bounds(&[BLOCK_INDEX_FORMAT, 1, 1, 0]).is_err());
+        // Runs of one stream, which the encoder cannot write, are rejected
+        // by the decoder: patch the second run's stream delta to zero.
+        let one = encode_block_bounds(&BlockIndex {
+            runs: vec![(1, vec![bound(1, 1, 1, 1)])],
+        })
+        .unwrap();
+        let mut two = encode_block_bounds(&BlockIndex {
+            runs: vec![(1, vec![bound(1, 1, 1, 1)]), (2, vec![bound(1, 1, 1, 1)])],
+        })
+        .unwrap()
+        .to_vec();
+        two[one.len()] = 0;
+        assert!(decode_block_bounds(&two).is_err());
+    }
+
+    #[test]
+    fn block_index_keys_are_their_own_record_type() {
+        let namespace = Namespace::new("default").unwrap();
+        let segment = SegmentId::new(0, 3_600_000_000_000);
+        let object = ObjectRef { id: 7, level: 2 };
+        let key = block_index_key(&namespace, segment, object);
+        assert_eq!(parse_record_prefix(&key).unwrap().2, RecordType::BlockIndex);
+        assert_eq!(decode_block_index_key(&key).unwrap(), object);
+        assert!(key.starts_with(&block_index_prefix(&namespace, segment)));
+        // Distinct from the object's other records, so that nothing reading
+        // those sees it.
+        assert_ne!(key, directory_key(&namespace, segment, object));
+        assert!(!key.starts_with(&directory_prefix(&namespace, segment)));
+        assert!(!key.starts_with(&record_prefix(&namespace, segment, RecordType::Run)));
+        assert!(decode_directory_key(&key).is_err());
+    }
+
+    fn arbitrary_index() -> impl Strategy<Value = BlockIndex> {
+        proptest::collection::vec(
+            (
+                1u32..50,
+                proptest::collection::vec(
+                    (any::<i64>(), any::<u64>(), any::<u32>(), any::<u32>()),
+                    1..20,
+                ),
+            ),
+            0..8,
+        )
+        .prop_map(|runs| {
+            let mut stream_id = 0u32;
+            BlockIndex {
+                runs: runs
+                    .into_iter()
+                    .map(|(gap, blocks)| {
+                        stream_id += gap;
+                        let blocks = blocks
+                            .into_iter()
+                            .map(|(min, span, rows, line_bytes)| BlockBound {
+                                min_timestamp_ns: min,
+                                max_timestamp_ns: min.saturating_add_unsigned(span),
+                                rows,
+                                line_bytes,
+                                ..BlockBound::default()
+                            })
+                            .collect();
+                        (stream_id, blocks)
+                    })
+                    .collect(),
+            }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn any_block_index_round_trips(index in arbitrary_index()) {
+            let encoded = encode_block_bounds(&index).unwrap();
+            prop_assert_eq!(decode_block_bounds(&encoded).unwrap(), index);
+        }
+
+        /// Decoding only some streams' runs is filtering the whole decode,
+        /// and still rejects what is wrong with the runs it skips.
+        #[test]
+        fn decoding_some_streams_is_filtering_all_of_them(
+            index in arbitrary_index(),
+            pick in proptest::collection::vec(any::<bool>(), 8),
+        ) {
+            let encoded = encode_block_bounds(&index).unwrap();
+            let streams = index
+                .runs
+                .iter()
+                .zip(pick.iter().cycle())
+                .filter(|(_, keep)| **keep)
+                .map(|((stream, _), _)| *stream)
+                .collect::<Vec<_>>();
+            let expected = BlockIndex {
+                runs: index
+                    .runs
+                    .iter()
+                    .filter(|(stream, _)| streams.contains(stream))
+                    .cloned()
+                    .collect(),
+            };
+            prop_assert_eq!(decode_block_bounds_for(&encoded, Some(&streams)).unwrap(), expected);
+            prop_assert_eq!(decode_block_bounds_for(&encoded, None).unwrap(), index);
+            // A cut anywhere is an error whichever runs are wanted.
+            for cut in 1..encoded.len().min(64) {
+                prop_assert_eq!(
+                    decode_block_bounds_for(&encoded[..cut], Some(&streams)).is_err(),
+                    decode_block_bounds(&encoded[..cut]).is_err()
+                );
+            }
+        }
+
+        #[test]
+        fn garbage_never_panics_the_block_index_decoder(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+            let _ = decode_block_bounds(&bytes);
+        }
     }
 }

@@ -39,6 +39,7 @@ enum RecordType {
     TraceHead = 4,
     AttributePosting = 5,
     TraceContinuation = 6,
+    PageTimes = 7,
 }
 
 /// Page metadata carries a compact copy of the page's trace directory so
@@ -194,6 +195,81 @@ pub(crate) fn decode_metadata_sequence(key: &[u8]) -> Result<u64> {
         return Err(Error::Corrupt("invalid trace page metadata key".to_owned()));
     }
     Ok(u64::from_be_bytes(key[offset..].try_into().unwrap()))
+}
+
+/// Leading byte of a [`RecordType::PageTimes`] value. Readers ignore
+/// records with any other, so a later format can replace this one.
+const PAGE_TIMES_VERSION: u8 = 1;
+
+/// Key of the page-time index record of the pages one flush wrote to
+/// `segment`, numbered from `first_sequence`.
+pub(crate) fn page_times_key(
+    namespace: &Namespace,
+    segment: SegmentId,
+    first_sequence: u64,
+) -> Bytes {
+    sequence_key(namespace, segment, RecordType::PageTimes, first_sequence)
+}
+
+pub(crate) fn page_times_prefix(namespace: &Namespace, segment: SegmentId) -> Bytes {
+    record_prefix(namespace, segment, RecordType::PageTimes).freeze()
+}
+
+/// The first page sequence a page-time index key names.
+pub(crate) fn decode_page_times_sequence(key: &[u8]) -> Result<u64> {
+    let (_, _, record_type, offset) = parse_record_prefix(key)?;
+    if record_type != RecordType::PageTimes || key.len() != offset + 8 {
+        return Err(Error::Corrupt(
+            "invalid trace page-time index key".to_owned(),
+        ));
+    }
+    Ok(u64::from_be_bytes(key[offset..].try_into().unwrap()))
+}
+
+/// `version │ pages: var_u32 │ base: var_u64 │ (min − base: var_u64 │
+/// max − min: var_u64) × pages`, the earliest and latest trace timestamps
+/// of consecutive pages, as their metadata records them.
+pub(crate) fn encode_page_times(pages: &[(u64, u64)]) -> Result<Bytes> {
+    let base = pages.iter().map(|&(min, _)| min).min().unwrap_or(0);
+    let mut bytes = BytesMut::with_capacity(12 + pages.len() * 6);
+    bytes.put_u8(PAGE_TIMES_VERSION);
+    var_u32::serialize(
+        u32::try_from(pages.len())
+            .map_err(|_| Error::Invalid("page-time index exceeds u32 pages".to_owned()))?,
+        &mut bytes,
+    );
+    var_u64::serialize(base, &mut bytes);
+    for &(min, max) in pages {
+        let span = max
+            .checked_sub(min)
+            .ok_or_else(|| Error::Invalid("page max timestamp precedes min".to_owned()))?;
+        var_u64::serialize(min - base, &mut bytes);
+        var_u64::serialize(span, &mut bytes);
+    }
+    Ok(bytes.freeze())
+}
+
+/// The `(min, max)` trace timestamps of each page a page-time index value
+/// covers, or `None` when it is malformed or of an unknown version, which
+/// readers treat as if the record were absent.
+pub(crate) fn decode_page_times(value: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let [PAGE_TIMES_VERSION, rest @ ..] = value else {
+        return None;
+    };
+    let mut buf = rest;
+    let count = var_u32::deserialize(&mut buf).ok()? as usize;
+    let base = var_u64::deserialize(&mut buf).ok()?;
+    // Each page takes at least two bytes.
+    if count == 0 || count > buf.len() / 2 {
+        return None;
+    }
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let min = base.checked_add(var_u64::deserialize(&mut buf).ok()?)?;
+        let max = min.checked_add(var_u64::deserialize(&mut buf).ok()?)?;
+        pages.push((min, max));
+    }
+    buf.is_empty().then_some(pages)
 }
 
 pub(crate) fn head_key(namespace: &Namespace, trace_id: TraceId) -> Bytes {
@@ -667,6 +743,7 @@ fn parse_record_prefix(bytes: &[u8]) -> Result<(Namespace, SegmentId, RecordType
         4 => RecordType::TraceHead,
         5 => RecordType::AttributePosting,
         6 => RecordType::TraceContinuation,
+        7 => RecordType::PageTimes,
         value => {
             return Err(Error::Corrupt(format!(
                 "unknown Traces record type {value}"

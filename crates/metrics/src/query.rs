@@ -588,6 +588,8 @@ pub(crate) mod test_utils {
         bucket_data: BucketData,
         /// Buckets read as if written before series fingerprints were stored.
         without_fingerprints: std::collections::HashSet<TimeBucket>,
+        /// Series sample reads started.
+        sample_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MockQueryReader {
@@ -596,6 +598,11 @@ pub(crate) mod test_utils {
         pub(crate) fn without_fingerprints(mut self, bucket: TimeBucket) -> Self {
             self.without_fingerprints.insert(bucket);
             self
+        }
+
+        /// Counts series sample reads started from now on.
+        pub(crate) fn sample_reads(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+            std::sync::Arc::clone(&self.sample_reads)
         }
     }
 
@@ -695,6 +702,10 @@ pub(crate) mod test_utils {
             start_ms: i64,
             end_ms: i64,
         ) -> Result<SeriesData> {
+            self.sample_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // As a storage read would, so concurrent reads overlap.
+            tokio::task::yield_now().await;
             if let Some((_, _, samples_map)) = self.bucket_data.get(bucket) {
                 let mut data = samples_map.get(&series_id).cloned().unwrap_or_default();
                 data.retain_range(start_ms, end_ms);
@@ -881,6 +892,7 @@ pub(crate) mod test_utils {
             MockQueryReader {
                 bucket_data: self.bucket_data,
                 without_fingerprints: Default::default(),
+                sample_reads: Default::default(),
             }
         }
     }

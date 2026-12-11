@@ -778,7 +778,9 @@ fn search_error(error: plural_traces::Error) -> ApiError {
 pub(crate) fn traces_error(error: plural_traces::Error) -> ApiError {
     match error {
         plural_traces::Error::Invalid(_) => ApiError::bad_request(error),
-        plural_traces::Error::Backpressure => ApiError::too_many_requests(error),
+        plural_traces::Error::Backpressure | plural_traces::Error::ReadBackpressure => {
+            ApiError::too_many_requests(error)
+        }
         plural_traces::Error::Unavailable(_)
         | plural_traces::Error::Storage(_)
         | plural_traces::Error::Shard(_) => ApiError::unavailable(error),
@@ -813,6 +815,21 @@ mod protocol_tests {
 
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    }
+
+    #[tokio::test]
+    async fn read_backpressure_is_retryable_and_distinct() {
+        let error = plural_traces::Error::ReadBackpressure;
+        assert!(error.to_string().starts_with("reads are at capacity"));
+        let response = search_error(error).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(
+            traces_error(plural_traces::Error::ReadBackpressure)
+                .into_grpc_status()
+                .code(),
+            tonic::Code::Unavailable
+        );
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ backfill.
 | `0x0e` | Object directory | Every run of one object, with its leaves |
 | `0x0f` | Summary | Per-stream row counts of a settled segment |
 | `0x10` | Search unindexed | Marks a segment holding rows written without the index |
+| `0x11` | Block index | Per-block time bounds, counts and level counts of an object's runs |
 
 ## Stream and label records
 
@@ -275,6 +276,111 @@ for forward scans, latest for backward scans), and rows are released to the
 query engine once no unfetched unit can precede them, so a satisfied limit
 stops reading mid-segment. The query page budget (`max_query_pages`) is
 charged per read unit, and query estimates count read units.
+
+### Block index
+
+A run records only the time range of all its blocks, so on dense data every
+run of a stream spans a whole read window. A limit-bound read could not tell
+which blocks it needed next, so it fetched and budgeted every run of the
+window before the newest rows could be released; a narrow window inside a
+long run, or a search matching a few rows of one, still fetched all of it; and
+a count of a window read the meta of every block only to see the row count in
+its header. Each object therefore has a block index record, under record type
+`0x11`, keyed like its directory (`record prefix || level || object ID`) and
+written in the same atomic apply as its blocks, so every flush and every
+merge output carries one. It says of every block of every run what can be
+said without reading it.
+
+```text
+BlockIndex value
+  format byte 1
+  run count (varint)
+  run, by increasing stream ID:
+    stream ID delta (varint)
+    block count (varint)
+    block, in block order:
+      min timestamp (zigzag varint, delta from the previous block's min)
+      max timestamp - min timestamp (varint)
+      rows (varint)
+      line bytes, the decompressed length of its lines (varint)
+      flags (byte): 1 rows are in timestamp order, 2 some row has `__error__`
+        metadata, 4 no row has structured metadata but `detected_level`,
+        8 levels are counted
+      if levels are counted: the number of levels present (varint), then for
+        each, by level code: the code (byte, 0 for rows without a level, else
+        its position in `detected_level`'s values plus one), its rows and its
+        line bytes (varints)
+```
+
+A block's levels are counted when every row's level has a code; they then sum
+to the block's rows and line bytes, which a reader checks. The values are
+computed once, from the rows, as the block is encoded. A merge copies a full
+block unchanged and carries its entry from its input's index when that
+agrees with the block's header, and computes it from the block's meta value
+otherwise; a re-blocked block is encoded afresh.
+
+Reads use it when it fits the run it describes: the same block count, the
+run's row total, and block times within the run's range. Otherwise, as for an
+object without an index or whose index cannot be decoded, the run is read
+whole as before; an index never changes a result, only how much is read.
+
+- **Limit-bound log reads** need the newest (or oldest) rows first, so the
+  index is used to find a cutoff: the time from which the blocks that lie
+  wholly in the window already hold the read's `limit` rows. Blocks that
+  reach it are read as few large units, grouped as below, as the read will
+  want them all; the rest are cut into units of at most 4 consecutive
+  blocks, bounded by the blocks' own timestamps, which are read in order and
+  only as far as a limit not met by the first needs. All units are ordered by
+  their bounds, so a satisfied limit stops reading. The cutoff changes only
+  the size of the units, never what a read may read: a read whose filters
+  drop rows goes on to the smaller units as it would have to anyway.
+- **Other log reads** read only the blocks of a run that overlap the window,
+  grouped so that those separated by at most 8 unwanted blocks share a read.
+- **Searches** whose candidate rows the full-text index gives read only the
+  blocks of a run that hold one; a row's block is found from the blocks' row
+  counts, and a read unit keeps the position in its run of its first row so
+  that decoding finds its candidates.
+- **Lineless metric reads** count a block of an isolated run that no
+  evaluation window splits from its entry, reading nothing: from its row and
+  line byte totals when no structured metadata is needed, and by level when
+  only `detected_level` is, if the block's levels are counted. The blocks a
+  window splits, and those whose levels are not counted, are read as before,
+  and only those: the read units of the rest are cut to exactly them.
+
+Memory is accounted in two places. The stored indexes a read has fetched
+are cached, within the block cache's bytes and not beside them: an eighth of
+the cache is for indexes, each kept as stored (so it weighs what it is, in
+bytes plus its entry), as a copy of exactly its bytes, and not at all when it
+is larger than a sixteenth of that eighth; the rest is for blocks. The
+operator's memory plan therefore holds as it is. `telemetry_cache_used_bytes`
+reports them as `cache="logs_block_indexes"`, and
+`logs_block_index_cache_total` counts `hit` and `miss`. An object without an
+index is never cached as lacking one, since one may be written for it. And
+what a read decodes of an index, the runs it wants, is held in the process's
+decode budget while the read plans with it and given back after: a read that
+cannot have the room within 250 ms goes without the index and reads its runs
+whole (`logs_block_index_lookups_total{result="unaffordable"}`), rather than
+wait on reads that may be waiting on it.
+
+The query page limit (`max_query_pages`) counts the objects a read touches,
+not the read units it makes of them: a page is charged the first time a read
+admits a unit of an object, however many units the index cut it into, so an
+index never needs more pages than reading the objects whole.
+
+Objects written before block indexes have none. Compatibility is a
+requirement, so nothing about them changes: reads of them are unchanged, and
+a writer's block index pass (every `summary_interval_seconds`, newest segment
+first, up to 64 objects a pass, noted by `logs_block_indexes_backfilled_total`
+and `logs_block_index_passes_total`) reads the block meta of each such object
+once and writes its index. It reads an object's blocks in batches of at most
+64 blocks or 8 MiB of the decode budget, each charged to the budget as a read
+of them is, and summarizes them off the async workers. `logs_block_index_lookups_total` counts, by
+`result` (`used`, `counted`, `missing`, `mismatch`, `unreadable`), the runs
+that reads planned with an index or without. The record type is new and the
+key and extractor versions are unchanged: an older server never scans the type
+and ignores it, and the objects it writes have no index until a newer writer
+indexes them. An older server's merges do not delete the index of an object
+they replace, which only lingers until the retention TTL.
 
 ### Lineless metric reads
 

@@ -119,6 +119,11 @@ result_cache:
 # half the budget and let max_concurrent queue bursts instead. Size the
 # budget to what the container can spare after its caches; the operator
 # sizes it from the memory limit, with half of that per query, at most 1 GiB.
+# Samples are charged bucket by bucket as a selector receives them. A query
+# reads a few buckets ahead of what it has charged, at most about 128 MiB of
+# decoded samples per series chunk it loads (fewer buckets when they are
+# large), so a query over a long range fails at its cap rather than first
+# decoding the whole range.
 query:
   max_concurrent: 32
   queue_timeout_seconds: 30

@@ -147,7 +147,10 @@ rollup:
 
 # How often writers summarize settled segments into per-minute row counts, split
 # by detected_level, which metric queries that read no lines, or filter only on
-# labels such as `| detected_level="error"`, count from; 0 disables it.
+# labels such as `| detected_level="error"`, count from; 0 disables it. The same
+# interval paces the pass that indexes the blocks of objects written before block
+# indexes (see the storage format), so that limit-bound reads of older segments
+# stop early.
 summary_interval_seconds: 300
 
 # Give every pushed entry a detected_level structured metadata field (trace,

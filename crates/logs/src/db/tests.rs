@@ -4512,3 +4512,1158 @@ async fn retaining_fewer_bytes_returns_the_rest_of_the_overdraft() {
     assert_eq!(budget.overdraft.load(Ordering::Acquire), 0);
     drop(first);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_out_the_decode_budget_overdraws_instead_of_failing() {
+    use crate::memory::{MemoryBudget, MemoryConfig};
+
+    // A 100 MiB process budget of which another read holds 70, so the
+    // allowance is its 64 MiB floor and the hard limit twice that.
+    let memory = MemoryBudget::new(&MemoryConfig {
+        decode_bytes: 100 << 20,
+        ..MemoryConfig::default()
+    });
+    let other = PageBudget::new(10);
+    let hog = other.decode(&memory, 70 << 20).await.unwrap();
+    let budget = PageBudget::new(10);
+    // The first unit takes the free 30 MiB, the next two overdraw within the
+    // allowance.
+    let first = budget.decode(&memory, 30 << 20).await.unwrap();
+    let second = budget.decode(&memory, 30 << 20).await.unwrap();
+    let third = budget.decode(&memory, 30 << 20).await.unwrap();
+    // The next two pass the allowance and wait out the budget, then overdraw
+    // within the hard limit rather than fail.
+    let fourth = budget.decode(&memory, 30 << 20).await.unwrap();
+    let fifth = budget.decode(&memory, 30 << 20).await.unwrap();
+    // Another would pass the hard limit, so it fails as read backpressure.
+    assert!(matches!(
+        budget.decode(&memory, 30 << 20).await,
+        Err(Error::ReadBackpressure)
+    ));
+    drop((first, second, third, fourth, fifth, hog));
+}
+
+mod block_index {
+    use super::*;
+    use crate::codec::SegmentSummary;
+    use crate::codec::{
+        BlockBound, BlockIndex, block_index_key, block_index_prefix, decode_block_bounds,
+        decode_block_index_key, decode_directory_key, decode_object, directory_key,
+        directory_prefix, encode_block_bounds,
+    };
+    use crate::db::query::SAMPLE_UNIT_BYTES;
+    use crate::model::{Field, Fields};
+    use crate::object::{ReadNeeds, read_blocks};
+    use crate::{Direction, QueryOptions, QueryRequest};
+    use common::storage::ReadHints;
+
+    const SERVICES: [&str; 4] = ["api", "worker", "db", "cache"];
+
+    fn indexing_config() -> Config {
+        let mut config = compacting_config();
+        config.retention = None;
+        // Four rows to a block and thousands to an object, so merged runs
+        // reach hundreds of blocks, several chunks of a read.
+        config.page = PageConfig {
+            target_size_bytes: 1 << 20,
+            max_rows: 4096,
+            rows_per_block: 4,
+        };
+        config.compaction.max_object_bytes = 1 << 20;
+        config.compaction.max_object_rows = 4096;
+        // As on a reader: block indexes are cached.
+        config.block_cache_capacity_bytes = 64 << 20;
+        config
+    }
+
+    /// Writes `rounds` flushes of rows of every service, at pseudo-random
+    /// timestamps in a few of them shared by streams, out of order across
+    /// flushes, and lets compaction merge them.
+    async fn populate(db: &LogDb, namespace: &Namespace, rounds: u64, seed: u64) {
+        populate_with(db, namespace, rounds, seed, false, 40, false).await;
+    }
+
+    /// [`populate`] with `rows` rows to a batch. When `ordered` each batch is
+    /// sorted by time, as the rows of a log are; when `advancing` each round
+    /// is a later slice of the segment than the last, as consecutive flushes
+    /// of one writer are, and otherwise rounds overlap, as those of many
+    /// writers do.
+    async fn populate_with(
+        db: &LogDb,
+        namespace: &Namespace,
+        rounds: u64,
+        seed: u64,
+        ordered: bool,
+        rows: u64,
+        advancing: bool,
+    ) {
+        let mut state = seed | 1;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..rounds {
+            let batches = SERVICES
+                .iter()
+                .map(|service| {
+                    let mut entries = (0..rows)
+                        .map(|row| {
+                            // A coarse grid makes timestamps collide, within
+                            // and across streams.
+                            let timestamp = if advancing {
+                                // Each round is its own slice of the segment,
+                                // as consecutive flushes of a log are.
+                                let slot = 10_000_000_000 / rounds as i64;
+                                1 + round as i64 * slot + (next(4_000) as i64) * (slot / 4_000)
+                            } else {
+                                1 + (next(4_000) * 2_000_000) as i64
+                            };
+                            // Most rows have a level, some none, and a few one
+                            // no code stands for; some have other metadata.
+                            let mut fields = Vec::new();
+                            match next(100) {
+                                0..=24 => {}
+                                25..=59 => fields.push(Field::new("detected_level", "info")),
+                                60..=74 => fields.push(Field::new("detected_level", "warn")),
+                                75..=96 => fields.push(Field::new("detected_level", "error")),
+                                97 => fields.push(Field::new("detected_level", "weird")),
+                                _ => fields.push(Field::new("detected_level", "debug")),
+                            }
+                            if next(10) == 0 {
+                                fields.push(Field::new("trace_id", format!("t{}", next(50))));
+                            }
+                            LogEntry::with_structured_metadata(
+                                timestamp,
+                                format!("{service} {round} {row} {timestamp}"),
+                                Fields::new(fields).unwrap(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if ordered {
+                        entries.sort_by_key(|entry| entry.timestamp_ns);
+                    }
+                    LogBatch::new(labels(service, "prod"), entries)
+                })
+                .collect();
+            db.write(namespace, batches).await.unwrap();
+            db.compacted().await;
+        }
+    }
+
+    async fn index_records(db: &LogDb, namespace: &Namespace) -> Vec<(ObjectRef, BlockIndex)> {
+        let mut found = Vec::new();
+        for segment in db
+            .visible_segment_ids(namespace, (0, 10_000_000_000), false)
+            .unwrap()
+        {
+            let mut records = db
+                .storage
+                .scan_prefix_iter(
+                    block_index_prefix(namespace, segment),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(record) = records.next().await.unwrap() {
+                found.push((
+                    decode_block_index_key(&record.key).unwrap(),
+                    decode_block_bounds(&record.value).unwrap(),
+                ));
+            }
+        }
+        found
+    }
+
+    /// Deletes every block index, leaving the store as one written before
+    /// they existed.
+    async fn forget_indexes(db: &LogDb, namespace: &Namespace) {
+        let writer = db.writer.clone().unwrap();
+        let mut ops = Vec::new();
+        for segment in db
+            .visible_segment_ids(namespace, (0, 10_000_000_000), false)
+            .unwrap()
+        {
+            let mut records = db
+                .storage
+                .scan_prefix_iter(
+                    block_index_prefix(namespace, segment),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(record) = records.next().await.unwrap() {
+                ops.push(RecordOp::Delete(record.key.clone()));
+            }
+        }
+        writer.apply(ops).await.unwrap();
+        db.block_indexed.lock().unwrap().clear();
+        // The cache holds what the store no longer does.
+        db.blocks.clear_indexes();
+    }
+
+    /// Every result of the queries below, as text, in a fixed order.
+    async fn answers(db: &LogDb, namespace: &Namespace) -> Vec<String> {
+        let mut answers = Vec::new();
+        for query in [
+            r#"{environment="prod"}"#,
+            r#"{service="api"}"#,
+            r#"{service=~"db|cache"}"#,
+        ] {
+            for (start, end) in [
+                (0, 10_000_000_000),
+                (1_000_000_000, 4_000_000_000),
+                (7_900_000_000, 8_100_000_000),
+                (9_990_000_000, 10_000_000_000),
+            ] {
+                for limit in [1, 7, 100, 1_000] {
+                    for direction in [Direction::Backward, Direction::Forward] {
+                        let result = db
+                            .query(
+                                namespace,
+                                &QueryRequest {
+                                    query: query.to_owned(),
+                                    start_ns: start,
+                                    end_ns: end,
+                                    step_ns: None,
+                                },
+                                QueryOptions {
+                                    limit,
+                                    direction,
+                                    ..QueryOptions::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        answers.push(format!(
+                            "{query} {start}..{end} limit {limit} {direction:?}: {result:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        // Searches, whose candidate rows come from the full-text index, and
+        // metric queries, which read lines or only their counts.
+        for query in [
+            r#"{service="api"} |= "api 3""#,
+            r#"{environment="prod"} |~ "db [0-9] 1""#,
+            r#"{environment="prod"} != "worker""#,
+            r#"{service=~"api|db"} |= "cache" or "worker 2""#,
+        ] {
+            for (start, end) in [(0, 10_000_000_000), (2_000_000_000, 3_500_000_000)] {
+                for limit in [3, 1_000] {
+                    for direction in [Direction::Backward, Direction::Forward] {
+                        let result = db
+                            .query(
+                                namespace,
+                                &QueryRequest {
+                                    query: query.to_owned(),
+                                    start_ns: start,
+                                    end_ns: end,
+                                    step_ns: None,
+                                },
+                                QueryOptions {
+                                    limit,
+                                    direction,
+                                    ..QueryOptions::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        answers.push(format!(
+                            "{query} {start}..{end} limit {limit} {direction:?}: {result:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        for query in [
+            r#"count_over_time({service="api"} |= "api" [1s])"#,
+            r#"sum by (service) (count_over_time({environment="prod"}[500ms]))"#,
+            r#"bytes_over_time({service=~"db|cache"}[2s])"#,
+            r#"sum(rate({environment="prod"} |= "cache 2" [1s]))"#,
+            r#"sum by (service, detected_level) (count_over_time({environment="prod"}[1s]))"#,
+        ] {
+            for (start, end, step) in [
+                (0, 10_000_000_000, 1_000_000_000),
+                (1_000_000_000, 4_000_000_000, 500_000_000),
+            ] {
+                let result = db
+                    .query(
+                        namespace,
+                        &QueryRequest::range(query, start, end, step),
+                        QueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                answers.push(format!("{query} {start}..{end}/{step}: {result:?}"));
+            }
+        }
+        answers
+    }
+
+    /// Every object of the namespace's segments has an index that lists each
+    /// of its runs and says of each block exactly what the block says of
+    /// itself, recomputed from the stored block without the index. Returns
+    /// the blocks checked.
+    async fn verify_indexes(db: &LogDb, namespace: &Namespace) -> usize {
+        let mut checked = 0;
+        for segment in db
+            .visible_segment_ids(namespace, (0, 10_000_000_000), false)
+            .unwrap()
+        {
+            let mut records = db
+                .storage
+                .scan_prefix_iter(
+                    directory_prefix(namespace, segment),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut objects = Vec::new();
+            while let Some(record) = records.next().await.unwrap() {
+                objects.push((
+                    decode_directory_key(&record.key).unwrap(),
+                    decode_object(&record.value).unwrap(),
+                ));
+            }
+            for (object, stored) in objects {
+                let record = db
+                    .storage
+                    .get(block_index_key(namespace, segment, object))
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{object:?} has no index"));
+                let index = decode_block_bounds(&record.value).unwrap();
+                assert_eq!(index.runs.len(), stored.runs.len(), "{object:?}");
+                let blocks = read_blocks(
+                    db.storage.as_ref(),
+                    namespace,
+                    segment,
+                    object,
+                    0..stored.blocks(),
+                    ReadNeeds { lines: false },
+                    ReadHints::default(),
+                )
+                .await
+                .unwrap();
+                let mut blocks = blocks.into_iter();
+                for run in &stored.runs {
+                    let bounds = index.run(run.stream_id).expect("a run of the object");
+                    assert_eq!(bounds.len(), run.blocks as usize);
+                    for bound in bounds {
+                        // Stored blocks carry no recorded bound, so this reads
+                        // the block's meta.
+                        let block = blocks.next().unwrap();
+                        assert!(block.stats.is_none());
+                        assert_eq!(*bound, block.bound().unwrap(), "{object:?}");
+                        checked += 1;
+                    }
+                    assert_eq!(
+                        bounds.iter().map(|b| u64::from(b.rows)).sum::<u64>(),
+                        u64::from(run.rows)
+                    );
+                    assert_eq!(
+                        bounds.iter().map(|b| b.min_timestamp_ns).min().unwrap(),
+                        run.min_timestamp_ns
+                    );
+                    assert_eq!(
+                        bounds.iter().map(|b| b.max_timestamp_ns).max().unwrap(),
+                        run.max_timestamp_ns
+                    );
+                }
+            }
+        }
+        checked
+    }
+
+    #[tokio::test]
+    async fn every_object_has_an_index_equal_to_what_its_blocks_say() {
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("indexed").unwrap();
+        populate(&db, &namespace, 12, 7).await;
+        assert!(index_records(&db, &namespace).await.len() > 1);
+        assert!(verify_indexes(&db, &namespace).await > 100);
+        db.close().await.unwrap();
+    }
+
+    /// Merges carry what is recorded of the blocks they copy, and compute it
+    /// for the blocks they re-encode, over several levels and for many
+    /// shapes of write: the index of every merged object is what its blocks
+    /// say.
+    #[tokio::test]
+    async fn merged_objects_have_indexes_equal_to_what_their_blocks_say() {
+        for (seed, rounds, rows_per_block) in [(1, 30, 4), (2, 20, 3), (9, 25, 8), (4, 6, 1)] {
+            let mut config = indexing_config();
+            config.page.rows_per_block = rows_per_block;
+            let db = LogDb::open(config).await.unwrap();
+            let namespace = Namespace::new("merged").unwrap();
+            populate(&db, &namespace, rounds, seed).await;
+            let checked = verify_indexes(&db, &namespace).await;
+            assert!(checked > 0, "seed {seed}");
+            // Some objects are merged outputs, of a level above 0.
+            assert!(
+                index_records(&db, &namespace)
+                    .await
+                    .iter()
+                    .any(|(object, _)| object.level > 0),
+                "seed {seed} did not merge"
+            );
+            db.close().await.unwrap();
+        }
+    }
+
+    /// Objects written before block indexes merge with ones written since:
+    /// the output's index is computed for the legacy blocks it copies, and
+    /// results are those of a store that never lacked indexes.
+    #[tokio::test]
+    async fn legacy_objects_merge_into_correctly_indexed_ones() {
+        let namespace = Namespace::new("mixed").unwrap();
+        let reference = LogDb::open(indexing_config()).await.unwrap();
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        for (round, seed) in [(0u64, 5u64), (1, 6), (2, 7)] {
+            for db in [&reference, &db] {
+                populate(db, &namespace, 6, seed + round).await;
+            }
+            // Everything so far is as it was written before block indexes.
+            forget_indexes(&db, &namespace).await;
+        }
+        // Now with indexes for what is written next, merging with the rest.
+        for db in [&reference, &db] {
+            populate(db, &namespace, 10, 99).await;
+        }
+        verify_indexes_of_objects_that_have_one(&db, &namespace).await;
+        assert_eq!(
+            answers(&db, &namespace).await,
+            answers(&reference, &namespace).await
+        );
+        // Backfill completes the picture, and still changes no answer.
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        while db.index_blocks().await.unwrap() > 0 {}
+        assert!(verify_indexes(&db, &namespace).await > 0);
+        assert_eq!(
+            answers(&db, &namespace).await,
+            answers(&reference, &namespace).await
+        );
+        db.close().await.unwrap();
+        reference.close().await.unwrap();
+    }
+
+    /// [`verify_indexes`] of the objects that have an index, which a store
+    /// with legacy objects does not all have.
+    async fn verify_indexes_of_objects_that_have_one(db: &LogDb, namespace: &Namespace) {
+        let mut verified = 0;
+        for (object, index) in index_records(db, namespace).await {
+            for segment in db
+                .visible_segment_ids(namespace, (0, 10_000_000_000), false)
+                .unwrap()
+            {
+                let Some(directory) = db
+                    .storage
+                    .get(directory_key(namespace, segment, object))
+                    .await
+                    .unwrap()
+                else {
+                    continue;
+                };
+                let stored = decode_object(&directory.value).unwrap();
+                let mut blocks = read_blocks(
+                    db.storage.as_ref(),
+                    namespace,
+                    segment,
+                    object,
+                    0..stored.blocks(),
+                    ReadNeeds { lines: false },
+                    ReadHints::default(),
+                )
+                .await
+                .unwrap()
+                .into_iter();
+                for run in &stored.runs {
+                    let bounds = index.run(run.stream_id).expect("a run of the object");
+                    assert_eq!(bounds.len(), run.blocks as usize);
+                    for bound in bounds {
+                        assert_eq!(*bound, blocks.next().unwrap().bound().unwrap());
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        assert!(verified > 0);
+    }
+
+    /// The hard requirement: a store written before block indexes, one with
+    /// them, and one backfilled answer every query identically.
+    #[tokio::test]
+    async fn results_do_not_depend_on_whether_blocks_are_indexed() {
+        for seed in [3, 11, 29] {
+            let db = LogDb::open(indexing_config()).await.unwrap();
+            let namespace = Namespace::new("equivalent").unwrap();
+            populate(&db, &namespace, 12, seed).await;
+
+            let with_indexes = answers(&db, &namespace).await;
+            let before = index_records(&db, &namespace).await;
+            assert!(!before.is_empty());
+
+            forget_indexes(&db, &namespace).await;
+            assert!(index_records(&db, &namespace).await.is_empty());
+            let legacy = answers(&db, &namespace).await;
+            assert_eq!(with_indexes.len(), legacy.len());
+            for (indexed, legacy) in with_indexes.iter().zip(&legacy) {
+                assert_eq!(indexed, legacy, "seed {seed}");
+            }
+
+            // Backfilling recreates exactly the indexes the writes made,
+            // and is done once it has. Segments are listed from storage.
+            db.flush().await.unwrap();
+            db.flush_memtable().await.unwrap();
+            let mut backfilled = 0;
+            loop {
+                let count = db.index_blocks().await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                backfilled += count;
+            }
+            assert_eq!(backfilled, before.len());
+            let mut after = index_records(&db, &namespace).await;
+            let mut before = before;
+            before.sort_by_key(|(object, _)| *object);
+            after.sort_by_key(|(object, _)| *object);
+            assert_eq!(after, before);
+            let filled = answers(&db, &namespace).await;
+            assert_eq!(filled, with_indexes, "seed {seed}");
+            db.close().await.unwrap();
+        }
+    }
+
+    /// Every block index record's key with its index.
+    async fn index_entries(db: &LogDb, namespace: &Namespace) -> Vec<(Bytes, BlockIndex)> {
+        let mut found = Vec::new();
+        for segment in db
+            .visible_segment_ids(namespace, (0, 10_000_000_000), false)
+            .unwrap()
+        {
+            let mut records = db
+                .storage
+                .scan_prefix_iter(
+                    block_index_prefix(namespace, segment),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(record) = records.next().await.unwrap() {
+                found.push((
+                    record.key.clone(),
+                    decode_block_bounds(&record.value).unwrap(),
+                ));
+            }
+        }
+        found
+    }
+
+    /// Replaces every one of `entries` with `replace` of its index, and drops
+    /// the decoded indexes cached from before, so later reads decode the
+    /// replacements.
+    async fn replace_indexes(
+        db: &LogDb,
+        entries: &[(Bytes, BlockIndex)],
+        replace: impl Fn(&BlockIndex) -> Bytes,
+    ) {
+        assert!(!entries.is_empty());
+        let ops = entries
+            .iter()
+            .map(|(key, index)| RecordOp::put_with_ttl(key.clone(), replace(index), Ttl::NoExpiry))
+            .collect();
+        db.writer.clone().unwrap().apply(ops).await.unwrap();
+        db.blocks.clear_indexes();
+    }
+
+    /// An index that does not describe its run, or cannot be read, is not
+    /// trusted, whatever wrote it.
+    #[tokio::test]
+    async fn an_index_that_does_not_fit_its_run_is_ignored() {
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("untrusted").unwrap();
+        populate(&db, &namespace, 12, 5).await;
+        let expected = answers(&db, &namespace).await;
+        let entries = index_entries(&db, &namespace).await;
+        assert!(!entries.is_empty());
+
+        // Right counts, wrong times and rows.
+        replace_indexes(&db, &entries, |index| {
+            let lying = BlockIndex {
+                runs: index
+                    .runs
+                    .iter()
+                    .map(|(stream, blocks)| {
+                        let block = BlockBound {
+                            min_timestamp_ns: 5,
+                            max_timestamp_ns: 5,
+                            rows: 1,
+                            line_bytes: 1,
+                            ..BlockBound::default()
+                        };
+                        (*stream, vec![block; blocks.len()])
+                    })
+                    .collect(),
+            };
+            encode_block_bounds(&lying).unwrap()
+        })
+        .await;
+        assert_eq!(answers(&db, &namespace).await, expected, "wrong bounds");
+        // One block too few.
+        replace_indexes(&db, &entries, |index| {
+            let mut short = index.clone();
+            for (_, blocks) in &mut short.runs {
+                blocks.pop();
+            }
+            encode_block_bounds(&short).unwrap()
+        })
+        .await;
+        assert_eq!(answers(&db, &namespace).await, expected, "short");
+        // The blocks' times shifted outside their run's.
+        replace_indexes(&db, &entries, |index| {
+            let mut shifted = index.clone();
+            for (_, blocks) in &mut shifted.runs {
+                for block in blocks {
+                    block.min_timestamp_ns =
+                        block.min_timestamp_ns.saturating_add(1_000_000_000_000);
+                    block.max_timestamp_ns =
+                        block.max_timestamp_ns.saturating_add(1_000_000_000_000);
+                }
+            }
+            encode_block_bounds(&shifted).unwrap()
+        })
+        .await;
+        assert_eq!(answers(&db, &namespace).await, expected, "shifted");
+        // Unreadable, from a format this version does not know to nothing.
+        replace_indexes(&db, &entries, |_| Bytes::from_static(&[200, 1, 2, 3])).await;
+        assert_eq!(answers(&db, &namespace).await, expected, "unknown format");
+        replace_indexes(&db, &entries, |_| Bytes::new()).await;
+        assert_eq!(answers(&db, &namespace).await, expected, "empty");
+        db.close().await.unwrap();
+    }
+
+    /// Bytes of decoding a read of the newest rows is charged.
+    async fn bytes_charged(db: &LogDb, namespace: &Namespace) -> u64 {
+        let budget = PageBudget::new(usize::MAX);
+        let mut rows = 0usize;
+        db.read_segments(
+            namespace,
+            (0, 10_000_000_000),
+            &StreamFilter::exact(Vec::new()),
+            &budget,
+            true,
+            |chunk| {
+                rows += chunk.len();
+                Ok(if rows >= 5 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            },
+        )
+        .await
+        .unwrap();
+        budget.admitted.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of decoding a full read of `filter` over `window` is charged, and
+    /// what it returns.
+    async fn full_read_charge(
+        db: &LogDb,
+        namespace: &Namespace,
+        window: (i64, i64),
+        filter: &StreamFilter,
+    ) -> (u64, Vec<String>) {
+        let budget = PageBudget::new(usize::MAX);
+        let targets = db
+            .scan_targets(namespace, window.0, window.1, filter)
+            .await
+            .unwrap();
+        let mut lines = Vec::new();
+        db.read_bounded_with(namespace, targets, &budget, |rows| {
+            lines.extend(rows.into_iter().map(|row| row.entry.line));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        lines.sort();
+        (budget.admitted.load(Ordering::Relaxed), lines)
+    }
+
+    /// A read that is not limit-bound reads only the blocks of a run that
+    /// overlap its window, and for a search only those holding a candidate
+    /// row, and returns what reading the runs whole does.
+    #[tokio::test]
+    async fn full_reads_skip_blocks_outside_their_window_and_without_candidates() {
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("pruned").unwrap();
+        populate_with(&db, &namespace, 6, 23, true, 100, true).await;
+        // One row of a rare term, which later writes merge into long runs.
+        db.write(
+            &namespace,
+            vec![LogBatch::new(
+                labels("api", "prod"),
+                vec![LogEntry::new(5_000_000_001, "uniqueneedle in the middle")],
+            )],
+        )
+        .await
+        .unwrap();
+        db.compacted().await;
+        populate_with(&db, &namespace, 6, 24, true, 100, true).await;
+        let everything = StreamFilter::exact(Vec::new());
+        let search =
+            StreamFilter::exact(Vec::new()).with_line_terms(Some(vec!["uniqueneedle".to_owned()]));
+        let narrow = (4_990_000_000, 5_010_000_000);
+        let whole = (0, 10_000_000_000);
+
+        let (window_indexed, window_rows) =
+            full_read_charge(&db, &namespace, narrow, &everything).await;
+        let (search_indexed, search_rows) = full_read_charge(&db, &namespace, whole, &search).await;
+        forget_indexes(&db, &namespace).await;
+        let (window_legacy, window_legacy_rows) =
+            full_read_charge(&db, &namespace, narrow, &everything).await;
+        let (search_legacy, search_legacy_rows) =
+            full_read_charge(&db, &namespace, whole, &search).await;
+
+        assert_eq!(window_rows, window_legacy_rows);
+        assert_eq!(search_rows, search_legacy_rows);
+        assert!(search_rows.iter().any(|line| line.contains("uniqueneedle")));
+        assert!(
+            window_indexed * 3 < window_legacy,
+            "narrow window: {window_indexed} bytes charged with indexes, {window_legacy} without"
+        );
+        assert!(
+            search_indexed * 3 < search_legacy,
+            "search: {search_indexed} bytes charged with indexes, {search_legacy} without"
+        );
+        db.close().await.unwrap();
+    }
+
+    /// Bytes of decoding the units of a metric query are charged, and its
+    /// answer.
+    async fn metric_charge(db: &LogDb, namespace: &Namespace, query: &str) -> (u64, String) {
+        let charged = Arc::new(AtomicU64::new(0));
+        let result = SAMPLE_UNIT_BYTES
+            .scope(
+                Arc::clone(&charged),
+                db.query(
+                    namespace,
+                    &QueryRequest::range(query, 0, 10_000_000_000, 1_000_000_000),
+                    QueryOptions::default(),
+                ),
+            )
+            .await
+            .unwrap();
+        (charged.load(Ordering::Relaxed), format!("{result:?}"))
+    }
+
+    /// What the segment's counts by stream, bucket and level are.
+    async fn segment_counts(db: &LogDb, namespace: &Namespace) -> String {
+        let summary = SegmentSummary {
+            generation: 0,
+            expires_at_unix_ms: None,
+            bucket_ns: 1_000_000_000,
+            levels: true,
+        };
+        let counts = db.count_segment(namespace, seg(0), &summary).await.unwrap();
+        format!("{:?}", counts.streams)
+    }
+
+    /// Counts that read no lines, with or without a level grouping, read only
+    /// the blocks an evaluation window splits and answer as reading every
+    /// block does; so do the counts a summary is made of, by level.
+    #[tokio::test]
+    async fn metric_counts_read_only_the_blocks_a_window_splits() {
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("counted").unwrap();
+        populate_with(&db, &namespace, 8, 31, true, 300, true).await;
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        let indexed_counts = segment_counts(&db, &namespace).await;
+        for query in [
+            r#"sum by (service) (count_over_time({environment="prod"}[1s]))"#,
+            r#"sum by (detected_level) (count_over_time({environment="prod"}[1s]))"#,
+            r#"sum by (service, detected_level) (bytes_over_time({environment="prod"}[2s]))"#,
+        ] {
+            let (indexed_bytes, indexed) = metric_charge(&db, &namespace, query).await;
+            forget_indexes(&db, &namespace).await;
+            let (legacy_bytes, legacy) = metric_charge(&db, &namespace, query).await;
+            assert_eq!(indexed, legacy, "{query}");
+            assert!(
+                indexed_bytes * 2 <= legacy_bytes,
+                "{query}: {indexed_bytes} bytes charged with indexes, {legacy_bytes} without"
+            );
+            assert_eq!(
+                segment_counts(&db, &namespace).await,
+                indexed_counts,
+                "{query}"
+            );
+            // Back to indexed, for the next query.
+            db.flush().await.unwrap();
+            db.flush_memtable().await.unwrap();
+            while db.index_blocks().await.unwrap() > 0 {}
+        }
+        db.close().await.unwrap();
+    }
+
+    /// The fewest pages, as `max_pages`, a query is allowed and still runs,
+    /// and its answer then.
+    async fn fewest_pages(
+        db: &LogDb,
+        namespace: &Namespace,
+        request: &QueryRequest,
+        limit: usize,
+    ) -> (usize, String) {
+        for max_pages in 1..=200 {
+            let result = db
+                .query(
+                    namespace,
+                    request,
+                    QueryOptions {
+                        max_pages,
+                        limit,
+                        direction: Direction::Backward,
+                        ..QueryOptions::default()
+                    },
+                )
+                .await;
+            match result {
+                Ok(result) => return (max_pages, format!("{result:?}")),
+                Err(Error::Query(message)) if message.contains("max_pages") => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        panic!("{} needs more than 200 pages", request.query);
+    }
+
+    /// The page limit counts the objects a query reads, so an index, which
+    /// cuts what is read of an object into smaller reads, needs no more
+    /// pages than reading without one does, however a query is shaped.
+    #[tokio::test]
+    async fn an_index_never_needs_more_pages_than_reading_without_one() {
+        // Rows in order, as a log's are, and out of order across flushes, as
+        // those of many writers are, so that merged runs interleave in time.
+        for (ordered, advancing) in [(true, true), (false, false), (true, false)] {
+            an_index_never_needs_more_pages(ordered, advancing).await;
+        }
+    }
+
+    async fn an_index_never_needs_more_pages(ordered: bool, advancing: bool) {
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("paged").unwrap();
+        populate_with(&db, &namespace, 8, 41, ordered, 300, advancing).await;
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        let range = |query: &str, start, end, step| QueryRequest::range(query, start, end, step);
+        let requests = [
+            range(
+                r#"count_over_time({service=~".+"}[10s])"#,
+                0,
+                10_000_000_000,
+                1_000_000_000,
+            ),
+            range(
+                r#"sum by (service) (count_over_time({environment="prod"}[1s]))"#,
+                0,
+                10_000_000_000,
+                1_000_000_000,
+            ),
+            range(
+                r#"sum by (detected_level) (rate({environment="prod"}[2s]))"#,
+                0,
+                10_000_000_000,
+                1_000_000_000,
+            ),
+            range(
+                r#"sum by (service, detected_level) (bytes_over_time({environment="prod"}[1s]))"#,
+                1_500_000_000,
+                7_300_000_000,
+                500_000_000,
+            ),
+            range(
+                r#"sum(count_over_time({environment="prod"} |= "api" [1s]))"#,
+                0,
+                10_000_000_000,
+                1_000_000_000,
+            ),
+            // A window inside the segment, which leaves blocks of a run out.
+            range(
+                r#"sum by (service) (count_over_time({environment="prod"} | label_format fixed="x" [500ms]))"#,
+                4_000_000_000,
+                5_000_000_000,
+                250_000_000,
+            ),
+            range(
+                r#"sum (count_over_time({environment="prod"} |~ "(api|db) [0-9]+ 1" [500ms]))"#,
+                4_300_000_000,
+                4_700_000_000,
+                100_000_000,
+            ),
+            // Stages that need the lines, so every block is read, not counted.
+            range(
+                r#"sum by (service) (count_over_time({environment="prod"} | label_format fixed="x" [1s]))"#,
+                0,
+                10_000_000_000,
+                1_000_000_000,
+            ),
+            range(
+                r#"sum by (detected_level) (count_over_time({service=~"api|db"} |~ "(api|db) [0-9]+" | label_format fixed="x" [2s]))"#,
+                500_000_000,
+                9_500_000_000,
+                1_000_000_000,
+            ),
+            QueryRequest {
+                query: r#"{environment="prod"}"#.to_owned(),
+                start_ns: 0,
+                end_ns: 10_000_000_000,
+                step_ns: None,
+            },
+            QueryRequest {
+                query: r#"{environment="prod"} |= "worker 3""#.to_owned(),
+                start_ns: 2_000_000_000,
+                end_ns: 9_000_000_000,
+                step_ns: None,
+            },
+        ];
+        for request in &requests {
+            for limit in [5, 1_000] {
+                let (indexed_pages, indexed) = fewest_pages(&db, &namespace, request, limit).await;
+                forget_indexes(&db, &namespace).await;
+                let (legacy_pages, legacy) = fewest_pages(&db, &namespace, request, limit).await;
+                assert_eq!(indexed, legacy, "{}", request.query);
+                assert!(
+                    indexed_pages <= legacy_pages,
+                    "{} limit {limit} (ordered {ordered}, advancing {advancing}): {indexed_pages} pages with indexes, {legacy_pages} without",
+                    request.query
+                );
+                db.flush().await.unwrap();
+                db.flush_memtable().await.unwrap();
+                while db.index_blocks().await.unwrap() > 0 {}
+            }
+        }
+        db.close().await.unwrap();
+    }
+
+    /// A limit-bound list of the namespace, which plans with block indexes.
+    async fn list(db: &LogDb, namespace: &Namespace) -> String {
+        let result = db
+            .query(
+                namespace,
+                &QueryRequest {
+                    query: r#"{environment="prod"}"#.to_owned(),
+                    start_ns: 0,
+                    end_ns: 10_000_000_000,
+                    step_ns: None,
+                },
+                QueryOptions {
+                    limit: 25,
+                    direction: Direction::Backward,
+                    ..QueryOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        format!("{result:?}")
+    }
+
+    /// An index is fetched once: reads of an object read before plan from
+    /// the cache, and answer as they did.
+    #[tokio::test]
+    async fn a_cached_index_is_not_fetched_again() {
+        let mut db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("cached").unwrap();
+        populate_with(&db, &namespace, 12, 53, true, 200, true).await;
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        let counting = count_reads(&mut db, vec![block_index_prefix(&namespace, seg(0))]);
+        let first = list(&db, &namespace).await;
+        let fetched = counting
+            .take()
+            .into_iter()
+            .map(|(gets, _)| gets)
+            .sum::<usize>();
+        assert!(fetched > 0, "the first read fetched no index");
+        assert!(db.blocks.index_weight() > 0);
+        let second = list(&db, &namespace).await;
+        assert_eq!(second, first);
+        assert_eq!(
+            counting
+                .take()
+                .into_iter()
+                .map(|(gets, _)| gets)
+                .sum::<usize>(),
+            0,
+            "the second read fetched indexes again"
+        );
+        // Without the cache, as on a writer, every read fetches.
+        db.blocks.clear_indexes();
+        assert_eq!(list(&db, &namespace).await, first);
+        assert!(
+            counting
+                .take()
+                .into_iter()
+                .map(|(gets, _)| gets)
+                .sum::<usize>()
+                > 0
+        );
+        db.close().await.unwrap();
+    }
+
+    /// The indexes the cache holds weigh no more than their share of the
+    /// block cache's bytes however many are read, and what they hold is
+    /// charged what it costs.
+    #[tokio::test]
+    async fn cached_indexes_stay_within_their_share_of_the_cache() {
+        let mut config = indexing_config();
+        // An eighth of this is 16 KiB, and an index worth keeping at most
+        // a sixteenth of that.
+        config.block_cache_capacity_bytes = 128 << 10;
+        let db = LogDb::open(config).await.unwrap();
+        let namespace = Namespace::new("bounded").unwrap();
+        populate_with(&db, &namespace, 12, 59, true, 200, true).await;
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        let first = list(&db, &namespace).await;
+        for _ in 0..3 {
+            assert_eq!(list(&db, &namespace).await, first);
+            assert!(
+                db.blocks.index_weight() <= (128 << 10) / 8,
+                "{} bytes of indexes cached",
+                db.blocks.index_weight()
+            );
+        }
+        // Nothing is kept for a cache of no bytes.
+        let mut off = indexing_config();
+        off.block_cache_capacity_bytes = 0;
+        let uncached = LogDb::open(off).await.unwrap();
+        let other = Namespace::new("uncached").unwrap();
+        populate_with(&uncached, &other, 12, 59, true, 200, true).await;
+        list(&uncached, &other).await;
+        assert_eq!(uncached.blocks.index_weight(), 0);
+        db.close().await.unwrap();
+        uncached.close().await.unwrap();
+    }
+
+    /// Planning with an index holds the decode budget for what it decodes,
+    /// gives it all back, and when there is no room does without the index and
+    /// reads as it would have, rather than wait on reads that may wait on it.
+    #[tokio::test]
+    async fn planning_with_an_index_is_charged_to_the_decode_budget() {
+        let db = LogDb::open(indexing_config()).await.unwrap();
+        let namespace = Namespace::new("accounted").unwrap();
+        populate_with(&db, &namespace, 12, 61, true, 200, true).await;
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        let capacity = db.memory.decode_available();
+        let indexed = list(&db, &namespace).await;
+        assert_eq!(db.memory.decode_available(), capacity, "budget leaked");
+        for query in [
+            r#"sum by (detected_level) (count_over_time({environment="prod"}[1s]))"#,
+            r#"count_over_time({service="api"} |= "api 3" [1s])"#,
+        ] {
+            db.query(
+                &namespace,
+                &QueryRequest::range(query, 0, 10_000_000_000, 1_000_000_000),
+                QueryOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(db.memory.decode_available(), capacity, "{query}");
+        }
+        // With the whole decode budget held elsewhere, planning cannot be
+        // charged: the lookup gives up after its wait, having fetched and
+        // cached nothing, and has the index once the budget is free.
+        db.blocks.clear_indexes();
+        let (segment, object) = {
+            let segment = seg(0);
+            let mut records = db
+                .storage
+                .scan_prefix_iter(
+                    block_index_prefix(&namespace, segment),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let record = records.next().await.unwrap().expect("an indexed object");
+            (segment, decode_block_index_key(&record.key).unwrap())
+        };
+        let held = db.memory.decode(capacity).await.unwrap();
+        let started = std::time::Instant::now();
+        let none = db
+            .block_index(&namespace, segment, object, &[0, 1, 2, 3], 1_000)
+            .await
+            .unwrap();
+        assert!(none.is_none(), "an index was planned with no room");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            db.blocks.index_weight(),
+            0,
+            "an index was fetched without room"
+        );
+        drop(held);
+        let found = db
+            .block_index(&namespace, segment, object, &[0, 1, 2, 3], 1_000)
+            .await
+            .unwrap();
+        let (index, permit) = found.expect("the index, with room");
+        assert!(!index.runs.is_empty());
+        // What it holds is its decoded size, and is given back.
+        assert_eq!(
+            db.memory.decode_available(),
+            capacity - 1_000 * std::mem::size_of::<BlockBound>() as u64
+        );
+        drop(permit);
+        assert_eq!(db.memory.decode_available(), capacity);
+        // And reads after all that read what they did before it.
+        assert_eq!(list(&db, &namespace).await, indexed);
+        assert_eq!(db.memory.decode_available(), capacity, "budget leaked");
+        db.close().await.unwrap();
+    }
+
+    /// What the index is for: a limit-bound read of long runs reads a small
+    /// part of them, and fewer units than reading them whole.
+    #[tokio::test]
+    async fn a_limit_bound_read_with_indexes_is_charged_less() {
+        let mut db = LogDb::open(indexing_config()).await.unwrap();
+        // Prefetch no more than one unit ahead, so that the units counted
+        // are those the read needed.
+        db.tuning.pipeline_units = 1;
+        db.tuning.segment_lookahead = 1;
+        let namespace = Namespace::new("frugal").unwrap();
+        populate(&db, &namespace, 12, 17).await;
+        let indexed = bytes_charged(&db, &namespace).await;
+        forget_indexes(&db, &namespace).await;
+        let whole = bytes_charged(&db, &namespace).await;
+        assert!(
+            indexed < whole,
+            "{indexed} bytes charged with indexes, {whole} without"
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_block_runs_are_indexed_too() {
+        let mut config = indexing_config();
+        config.page.rows_per_block = 1_000;
+        let db = LogDb::open(config).await.unwrap();
+        let namespace = Namespace::new("short").unwrap();
+        populate(&db, &namespace, 3, 2).await;
+        assert!(verify_indexes(&db, &namespace).await > 0);
+        db.flush().await.unwrap();
+        db.flush_memtable().await.unwrap();
+        // Written with their indexes, so there is nothing to backfill.
+        assert_eq!(db.index_blocks().await.unwrap(), 0);
+        db.close().await.unwrap();
+    }
+}

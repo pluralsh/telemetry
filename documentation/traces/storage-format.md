@@ -47,6 +47,7 @@ reingested; there is no legacy discovery fallback or backfill.
 | `0x04` | Trace head | A trace's first page and page count (merge record) |
 | `0x05` | Attribute posting | Attribute term to trace indexes |
 | `0x06` | Trace continuation | One page of a trace |
+| `0x07` | Page-time index | Trace time bounds of the pages one flush wrote |
 
 ## Page records
 
@@ -79,6 +80,45 @@ Readers reject summaries that are unordered or disagree with the page bounds.
 A trace's continued bit is set when an earlier page of the same flush holds
 it. A clear bit does not mean the trace has no other pages: a later flush may
 add pages without reading this one, and only the trace head counts them.
+
+```text
+PageTimes (0x07)
+KEY   common scope │ first page sequence: u64 BE
+VALUE ┌─────────┬─────────┬─────────┬───────────────────────────────────────────┐
+      │ version │ pages   │ base ts │ page bounds × pages                       │
+      │ u8 = 1  │ var_u32 │ var_u64 │ min ts − base:var_u64 │ max − min:var_u64 │
+      └─────────┴─────────┴─────────┴───────────────────────────────────────────┘
+```
+
+### Page-time index
+
+Every flush writes one `PageTimes` record per segment it writes to, in the
+same atomic apply as the pages, covering the consecutive pages it numbered
+from the key's sequence: for each, the earliest span start and latest span
+end of its traces, the bounds its metadata records. Base is the least page
+minimum. The record has the TTL of the page records, so it expires, merges
+and is dropped with its segment like them, and a [rollup](../common/segment-rollup.md),
+which re-writes traces through the ordinary write path, gives the rollup
+segment records of its own. Rollups copy closed hours in order, so the pages
+of a wide segment roughly follow time and the index splits them into few
+runs.
+
+A search whose window covers only part of a segment's span reads the
+segment's index first, and skips the pages it proves hold no trace in the
+window: their metadata is not decoded, runs of more than six of them are not
+read, and the postings of an exact predicate (whose keys end in the page
+sequence) are read only over the pages left; other postings are read whole
+and the skipped pages dropped. A query with several clauses still reads
+every posting in range, since it picks the clause with the fewest postings
+to drive candidates. A window covering a segment's whole span does not read
+its index. Skipping only drops pages whose metadata would rule them out, so
+results do not change.
+
+The index is optional. Pages without a record (written by releases before
+it) are never skipped, so older segments, and segments holding pages from
+both, read exactly as before. A record of another version, or one that does
+not decode completely, is ignored as if absent. Readers before the index
+never read the record type.
 
 `NextPageSequence` is rewritten by every flush to its segment. The flusher
 keeps each segment's next sequence in memory and reads the record only the
@@ -274,6 +314,46 @@ reads their heads at load time; a candidate some clause missed, seen on one
 page with a clear continued bit, is kept only if its head counts more pages. A
 trace written across a routing-epoch cutover can have heads in more than one
 shard; readers merge the partial traces.
+
+### Listing search candidates
+
+TraceQL search evaluates candidates in result order `(start, trace ID)`
+until its limit, so it lists them as it goes rather than all at once. It
+scans the segments of every local shard together in ascending start order,
+a few at a time (doubling up to 64 per shard, but no more than the
+largest segment scanned so far suggests hold 32 MiB of candidates). A page is always written to
+the segment of its flush's earliest span for the trace, or to a rollup
+segment starting before that one, so no trace on a page starts before its
+segment: once every segment starting before `B` is scanned, any part not
+yet seen starts at `B` or later. A candidate seen starting before `B` is
+settled once its heads on every shard place none of its pages in a segment
+not yet scanned (heads are read only for the candidates taken, in order);
+its parts, confirmation and position are then those a whole listing
+finds, and the unconfirmed-candidate head check above runs only for
+candidates reached. Candidates go out once they start before `B` and
+before every unsettled one. A candidate with pages further on keeps the
+scan going, and once every segment is scanned all are settled without
+heads, so the worst case is the whole listing. While a rollup is pending,
+a head can name a copy whose source page is still read, so the whole
+range is scanned before anything is settled, still slice by slice.
+
+The candidates a listing holds are charged, per storage shard, to a 256 MiB
+budget shared by concurrent searches. Before it reads a slice, a listing
+reserves what the slice is expected to hold (64 KiB a segment at first, then
+the most any segment scanned has held). While it reads, it charges the
+candidates of each page of metadata as it decodes them, and the postings it
+gathered for the slice, drawing on that reservation first, so it never
+holds more than one page of candidates it has not charged. Once the slice
+is read, the charge is settled to the candidates kept and the rest given
+back. A listing that cannot reserve more
+within a second fails with a `reads are at capacity` error (HTTP 429, gRPC
+unavailable), distinct from the writer's capacity error.
+`traces_candidate_listings_total{outcome}` counts listings that stopped
+early (`early_stop`), scanned everything (`exhausted`) or were made to
+(`fallback`); `traces_candidate_segments_total{read}` counts segments
+`scanned` and `skipped`, and
+`traces_memory_budget_rejections_total{budget="candidates"}` rejections.
+The legacy attribute search, which returns every match, lists whole.
 
 Attribute keys distinguish resource and span attributes and span intrinsics,
 and string, boolean, integer, and double values. Postings identify candidate

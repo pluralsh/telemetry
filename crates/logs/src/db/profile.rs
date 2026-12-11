@@ -13,8 +13,10 @@ use common::storage::slate::warm::{
 use slatedb::config::DbReaderOptions;
 use tokio_util::sync::CancellationToken;
 
+use super::query::ADMITTED_BYTES;
 use super::*;
 use crate::config::{CompactionConfig, PageConfig};
+use crate::model::{Field, Fields};
 use crate::{Direction, LogBatch, LogEntry, QueryOptions, QueryRequest};
 
 // The server's allocator, so profiles weigh allocation as it does.
@@ -520,6 +522,8 @@ fn classify_key(key: &[u8]) -> &'static str {
         Some(13) => "rollup",
         Some(14) => "object_directory",
         Some(15) => "summary",
+        Some(16) => "search_unindexed",
+        Some(17) => "block_index",
         Some(_) => "catalog",
     }
 }
@@ -1207,7 +1211,11 @@ async fn ingest_clusters(config: &Config, namespace: &Namespace, hours: i64) {
     }
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     let mut streams = Vec::new();
-    for (cluster, count, daily) in CLUSTERS {
+    for (cluster, count, daily) in CLUSTERS.iter().copied().filter(|(name, ..)| {
+        std::env::var("PROFILE_CLUSTERS").is_err_and(|_| true)
+            || std::env::var("PROFILE_CLUSTERS")
+                .is_ok_and(|names| names.split(',').any(|wanted| wanted == *name))
+    }) {
         let weights = (0..count)
             .map(|rank| 1.0 / ((rank + 1) as f64).powf(1.1))
             .collect::<Vec<_>>();
@@ -1223,7 +1231,9 @@ async fn ingest_clusters(config: &Config, namespace: &Namespace, hours: i64) {
             .unwrap();
             streams.push(Synth {
                 labels,
-                per_flush: daily as f64 * weight / total * FLUSH_SECONDS as f64 / 86_400.0,
+                per_flush: daily as f64 * weight / total * FLUSH_SECONDS as f64 / 86_400.0
+                    * std::env::var("PROFILE_SCALE")
+                        .map_or(1.0, |scale| scale.parse::<f64>().unwrap()),
                 owed: rng.below(1000) as f64 / 1000.0,
             });
         }
@@ -1251,7 +1261,13 @@ async fn ingest_clusters(config: &Config, namespace: &Namespace, hours: i64) {
                 .into_iter()
                 .map(|ts| {
                     let word = WORDS[rng.below(WORDS.len() as u64) as usize];
-                    LogEntry::new(
+                    let level = match rng.below(100) {
+                        0..=79 => "info",
+                        80..=89 => "warn",
+                        90..=97 => "error",
+                        _ => "debug",
+                    };
+                    LogEntry::with_structured_metadata(
                         ts,
                         format!(
                             "ts={ts} level=info caller=handler.go:{} msg=\"{word}\" trace_id={:016x} span_id={:08x} duration_ms={} status={}",
@@ -1261,16 +1277,27 @@ async fn ingest_clusters(config: &Config, namespace: &Namespace, hours: i64) {
                             rng.below(5000),
                             200 + rng.below(4) * 100,
                         ),
+                        Fields::new(vec![Field::new("detected_level", level)]).unwrap(),
                     )
                 })
                 .collect::<Vec<_>>();
             rows += entries.len();
             batches.push(LogBatch::new(stream.labels.clone(), entries));
         }
-        writer
-            .write_with_durability(namespace, batches, Durability::Written)
-            .await
-            .unwrap();
+        // As a client does, retries what the writer sheds while compaction
+        // catches up.
+        loop {
+            match writer
+                .write_with_durability(namespace, batches.clone(), Durability::Written)
+                .await
+            {
+                Err(Error::Backpressure) => tokio::time::sleep(Duration::from_millis(100)).await,
+                result => {
+                    result.unwrap();
+                    break;
+                }
+            };
+        }
         if flush % 360 == 359 {
             println!(
                 "ingested hour {} rows {rows} in {:.0}s",
@@ -1293,6 +1320,8 @@ async fn ingest_clusters(config: &Config, namespace: &Namespace, hours: i64) {
 /// An object store that sleeps before every read, as S3's first-byte latency
 /// does, and counts them.
 static GET_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Bytes [`SlowStore`] has served.
+static GET_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Every [`SlowStore`] read's start, end and key, for wave analysis.
 static GET_SPANS: std::sync::Mutex<Vec<(Instant, Instant, String)>> =
     std::sync::Mutex::new(Vec::new());
@@ -1364,6 +1393,18 @@ impl slatedb::object_store::ObjectStore for SlowStore {
         let started = Instant::now();
         tokio::time::sleep(self.latency).await;
         let result = self.inner.get_opts(location, options).await;
+        if let Ok(read) = &result {
+            let bytes = read.range.end - read.range.start;
+            GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            // `PROFILE_MBPS` models each read's transfer at that rate, as one
+            // S3 connection streams, on top of its round trip.
+            if let Some(mbps) = std::env::var("PROFILE_MBPS")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+            {
+                tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / (mbps * 1e6))).await;
+            }
+        }
         GET_SPANS
             .lock()
             .unwrap()
@@ -1486,6 +1527,7 @@ async fn cold_reader_cached(
         settle_after: config.compaction.finalize_after,
         summary_bucket: crate::db::summary::SUMMARY_BUCKET,
         summarized: Default::default(),
+        block_indexed: Default::default(),
         period_summaries: Default::default(),
     };
     (db, cache)
@@ -2476,6 +2518,29 @@ fn waves(spans: &[(Instant, Instant, String)]) -> Waves {
     }
 }
 
+/// The longest chain of reads each starting after the previous ended, as
+/// `waves` counts it, with the reads themselves.
+fn critical_chain(spans: &[(Instant, Instant, String)]) -> Vec<(Instant, Instant, String)> {
+    let mut by_end = spans.to_vec();
+    by_end.sort_by_key(|(_, end, _)| *end);
+    let mut chain = vec![(1usize, None::<usize>); by_end.len()];
+    for i in 0..by_end.len() {
+        for j in 0..i {
+            if by_end[j].1 <= by_end[i].0 && chain[j].0 + 1 > chain[i].0 {
+                chain[i] = (chain[j].0 + 1, Some(j));
+            }
+        }
+    }
+    let mut at = (0..by_end.len()).max_by_key(|&i| (chain[i].0, by_end[i].1));
+    let mut out = Vec::new();
+    while let Some(i) = at {
+        out.push(by_end[i].clone());
+        at = chain[i].1;
+    }
+    out.reverse();
+    out
+}
+
 #[test]
 fn waves_count_dependent_reads() {
     let origin = Instant::now();
@@ -3066,5 +3131,322 @@ async fn profile_metadata_warm() {
             }
         }
         other => panic!("unknown PROFILE_MODE {other}"),
+    }
+}
+
+/// A narrow window of a log list query inside data that compaction has merged
+/// into large runs, cold with `PROFILE_LATENCY_MS` of object-store latency:
+/// what it reads from the object store and charges the decode budget.
+/// Ingests `PROFILE_HOURS` (3) of production-shaped logs into a fresh
+/// `PROFILE_STORE` unless it exists; the window is `PROFILE_WINDOW_MIN` (10)
+/// minutes starting `PROFILE_AGO_MIN` (150) minutes before the data's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual profiling"]
+async fn profile_window_in_run() {
+    let store = std::path::PathBuf::from(std::env::var("PROFILE_STORE").unwrap());
+    let var = |name: &str, default: i64| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let hours = var("PROFILE_HOURS", 3);
+    let latency = Duration::from_millis(var("PROFILE_LATENCY_MS", 20) as u64);
+    let namespace = Namespace::new("default").unwrap();
+    let config = production_config(&store);
+    // The window is fixed against the data's end, kept beside the store, so
+    // runs over one store read the same rows.
+    let marker = store.with_extension("end");
+    if !store.exists() {
+        std::fs::write(&marker, profile_end(FLUSH_SECONDS).to_string()).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        ingest_clusters(&config, &namespace, hours).await;
+        let writer = LogDb::open(config.clone()).await.unwrap();
+        settle(&writer, Duration::from_secs(10), Duration::from_secs(300)).await;
+        writer.close().await.unwrap();
+    }
+    let end: i64 = std::fs::read_to_string(&marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // `PROFILE_ROLLUP_DAY=1` rolls the closed day up as the writer's rollup
+    // pass does, as data older than a day is, once, and lets it merge.
+    let rolled = store.with_extension("rolled");
+    if std::env::var("PROFILE_ROLLUP_DAY").is_ok() && !rolled.exists() {
+        let writer = LogDb::open(config.clone()).await.unwrap();
+        let started = Instant::now();
+        // Passes until every closed window and day is rolled up.
+        let mut sealed = 0;
+        loop {
+            let pass = writer
+                .rollup_at(
+                    &common::storage::rollup::RollupConfig::default(),
+                    end + 2 * 86_400 * SECOND,
+                )
+                .await
+                .unwrap();
+            sealed += pass;
+            if pass == 0 {
+                break;
+            }
+        }
+        let settled = settle(&writer, Duration::from_secs(10), Duration::from_secs(900)).await;
+        println!(
+            "rolled up {sealed} segments in {:.0}s (settled {:.0}s)",
+            started.elapsed().as_secs_f64(),
+            settled.as_secs_f64()
+        );
+        writer.flush().await.unwrap();
+        writer.flush_memtable().await.unwrap();
+        writer.close().await.unwrap();
+        std::fs::write(&rolled, "").unwrap();
+    }
+    // `PROFILE_INDEX_MODE=drop` first deletes every block index, leaving the
+    // store as written before they existed; `backfill` then indexes it again
+    // as the writer's pass does, timing it.
+    if let Ok(mode) = std::env::var("PROFILE_INDEX_MODE") {
+        let writer = LogDb::open(config.clone()).await.unwrap();
+        let slate = writer.storage.slate_read().unwrap();
+        let mut ops = Vec::new();
+        for (prefix, _) in slate.segment_sizes() {
+            let Ok((namespace, segment, _)) = crate::codec::KEY_SCOPE.parse(&prefix) else {
+                continue;
+            };
+            let mut records = writer
+                .storage
+                .scan_prefix_iter(
+                    crate::codec::block_index_prefix(&namespace, segment),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(record) = records.next().await.unwrap() {
+                ops.push(RecordOp::Delete(record.key.clone()));
+            }
+        }
+        println!("dropping {} block indexes", ops.len());
+        if !ops.is_empty() {
+            writer.writer.clone().unwrap().apply(ops).await.unwrap();
+        }
+        if mode == "backfill" {
+            let started = Instant::now();
+            let (mut passes, mut total) = (0, 0);
+            loop {
+                let count = writer.index_blocks().await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                passes += 1;
+                total += count;
+            }
+            println!(
+                "backfilled {total} objects in {passes} passes, {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        writer.flush().await.unwrap();
+        writer.flush_memtable().await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let window = var("PROFILE_WINDOW_MIN", 10) * 60 * SECOND;
+    let start = end - var("PROFILE_AGO_MIN", 150) * 60 * SECOND;
+    let cluster = std::env::var("PROFILE_CLUSTER").unwrap_or_else(|_| "mgmt".to_owned());
+    // `PROFILE_QUERY=histogram` times Console's level histogram, a metric
+    // query over the whole window in 5-minute steps.
+    let histogram = std::env::var("PROFILE_QUERY").as_deref() == Ok("histogram");
+    let queries = [
+        (
+            if histogram { "histogram" } else { "list" },
+            if histogram {
+                format!(
+                    r#"sum by (detected_level) (count_over_time({{cluster="{cluster}"}}[300s]))"#
+                )
+            } else {
+                format!(r#"{{cluster="{cluster}"}}"#)
+            },
+        ),
+        (
+            "search",
+            format!(r#"{{cluster="{cluster}"}} |= "no-such-text""#),
+        ),
+    ];
+    for (name, query) in queries
+        .into_iter()
+        .filter(|(name, _)| *name == "list" || std::env::var("PROFILE_SKIP_SEARCH").is_err())
+    {
+        let request = if histogram {
+            let step = 300 * SECOND;
+            QueryRequest::range(
+                query,
+                start / step * step,
+                (start + window) / step * step,
+                step,
+            )
+        } else {
+            QueryRequest {
+                query,
+                start_ns: start,
+                end_ns: start + window,
+                step_ns: None,
+            }
+        };
+        let options = QueryOptions {
+            direction: Direction::Backward,
+            limit: var("PROFILE_LIMIT", 1000) as usize,
+            ..QueryOptions::default()
+        };
+        let mut runs = Vec::new();
+        let mut warm = (0.0, 0usize);
+        let mut peak = 0u64;
+        for _ in 0..3 {
+            let gets = Arc::new(AtomicUsize::new(0));
+            let db = cold_reader(&config, latency, &gets).await;
+            gets.store(0, Ordering::Relaxed);
+            GET_BYTES.store(0, Ordering::Relaxed);
+            ADMITTED_BYTES.store(0, Ordering::Relaxed);
+            crate::db::PEAK_DECODE_BYTES.store(0, Ordering::Relaxed);
+            GET_SPANS.lock().unwrap().clear();
+            let started = Instant::now();
+            let result = match db.query(&namespace, &request, options.clone()).await {
+                Ok(result) => result,
+                Err(error) => {
+                    println!(
+                        "{name}: ERROR after {:.0}ms, gets {}, read {} KiB, decode budget charged {} KiB: {error}",
+                        ms(started.elapsed()),
+                        gets.load(Ordering::Relaxed),
+                        GET_BYTES.load(Ordering::Relaxed) >> 10,
+                        ADMITTED_BYTES.load(Ordering::Relaxed) >> 10,
+                    );
+                    db.close().await.unwrap();
+                    continue;
+                }
+            };
+            peak = crate::db::PEAK_DECODE_BYTES.load(Ordering::Relaxed) >> 10;
+            let total = ms(started.elapsed());
+            let spans = std::mem::take(&mut *GET_SPANS.lock().unwrap());
+            if std::env::var("PROFILE_CHAIN").is_ok() {
+                let shape = waves(&spans);
+                println!(
+                    "  {name}: {total:.0}ms, reads {} waves {} busy {:.0}ms peak {}; dependent chain:",
+                    shape.reads, shape.waves, shape.busy_ms, shape.peak
+                );
+                for (start, end, key) in critical_chain(&spans) {
+                    println!(
+                        "    {:>6.0} - {:>6.0}ms  {key}",
+                        ms(start - started),
+                        ms(end - started)
+                    );
+                }
+            }
+            let cold = (
+                ms(started.elapsed()),
+                gets.load(Ordering::Relaxed),
+                GET_BYTES.load(Ordering::Relaxed) >> 10,
+                ADMITTED_BYTES.load(Ordering::Relaxed) >> 10,
+                {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    format!("{result:?}").hash(&mut hasher);
+                    hasher.finish() as usize
+                },
+            );
+            // The same query again on the same reader, as a dashboard
+            // repeats one, with its caches warm.
+            gets.store(0, Ordering::Relaxed);
+            let again = Instant::now();
+            for _ in 0..3 {
+                db.query(&namespace, &request, options.clone())
+                    .await
+                    .unwrap();
+            }
+            warm = (ms(again.elapsed()) / 3.0, gets.load(Ordering::Relaxed) / 3);
+            runs.push(cold);
+            db.close().await.unwrap();
+        }
+        if runs.len() < 3 {
+            continue;
+        }
+        runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (time, gets, read_kib, admitted_kib, shown) = runs[1];
+        println!(
+            "{name}: median {time:.0}ms, gets {gets}, read {read_kib} KiB, decode budget charged {admitted_kib} KiB, peak held {peak} KiB, result hash {shown:x}; warm repeat {:.0}ms, gets {}",
+            warm.0, warm.1
+        );
+    }
+}
+
+/// A burst of `PROFILE_BURST` (8) concurrent range queries on one cold reader
+/// whose decode budget is `PROFILE_DECODE_MB` (default 20), as one Console
+/// view fans out: how many finish, how many fail with backpressure, and how
+/// long they take. Uses the store `profile_window_in_run` ingests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual profiling"]
+async fn profile_decode_burst() {
+    let store = std::path::PathBuf::from(std::env::var("PROFILE_STORE").unwrap());
+    let var = |name: &str, default: i64| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let latency = Duration::from_millis(var("PROFILE_LATENCY_MS", 20) as u64);
+    let burst = var("PROFILE_BURST", 8) as usize;
+    let namespace = Namespace::new("default").unwrap();
+    let mut config = production_config(&store);
+    config.memory.decode_bytes = (var("PROFILE_DECODE_MB", 20) as u64) << 20;
+    let end: i64 = std::fs::read_to_string(store.with_extension("end"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let clusters = CLUSTERS.map(|(name, ..)| name);
+    for round in 0..3 {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let db = cold_reader(&config, latency, &gets).await;
+        let started = Instant::now();
+        let results = futures::future::join_all((0..burst).map(|index| {
+            let (db, namespace) = (&db, &namespace);
+            // Console's list of a cluster over `PROFILE_BURST_WINDOW_MIN`
+            // (360) minutes, each view a little later than the last.
+            let window = var("PROFILE_BURST_WINDOW_MIN", 360) * 60 * SECOND;
+            let ago = var("PROFILE_BURST_AGO_MIN", 10) * 60 * SECOND;
+            let request = QueryRequest {
+                query: format!(r#"{{cluster="{}"}}"#, clusters[index % 3]),
+                start_ns: end - window - ago + (index as i64) * 20 * SECOND,
+                end_ns: end - ago + (index as i64) * 20 * SECOND,
+                step_ns: None,
+            };
+            async move {
+                let started = Instant::now();
+                let result = db
+                    .query(
+                        namespace,
+                        &request,
+                        QueryOptions {
+                            direction: Direction::Backward,
+                            limit: 200,
+                            ..QueryOptions::default()
+                        },
+                    )
+                    .await;
+                (ms(started.elapsed()), result)
+            }
+        }))
+        .await;
+        let failed = results
+            .iter()
+            .filter(|(_, result)| matches!(result, Err(Error::ReadBackpressure)))
+            .count();
+        let other = results
+            .iter()
+            .filter(|(_, result)| matches!(result, Err(error) if !matches!(error, Error::ReadBackpressure)))
+            .count();
+        let mut times = results.iter().map(|(time, _)| *time).collect::<Vec<_>>();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "round {round}: {burst} queries in {:.0}ms, ok {}, backpressure {failed}, other errors {other}, per-query ms min {:.0} median {:.0} max {:.0}",
+            ms(started.elapsed()),
+            burst - failed - other,
+            times[0],
+            times[times.len() / 2],
+            times[times.len() - 1],
+        );
+        db.close().await.unwrap();
     }
 }
