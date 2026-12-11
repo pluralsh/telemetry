@@ -3100,46 +3100,50 @@
           "appearsIn": [
             "PseudoFSConfigSpec"
           ],
-          "doc": "PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a\nlimit unset use its default; larger requested values are capped.",
+          "doc": "PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a\nlimit unset use its default; larger requested values are capped.\nThe operator applies Tree defaults when the PseudoFS image supports Tree.",
           "enumValues": [],
           "fields": [
             {
-              "default": "32",
-              "doc": "",
+              "default": "",
+              "doc": "DefaultTreeDepth defaults to 32 on images that support Tree.",
               "name": "defaultTreeDepth",
               "rules": [],
               "type": "integer",
               "validation": [
+                "Maximum: 4.294967295e+09",
                 "Minimum: 1"
               ]
             },
             {
-              "default": "256",
-              "doc": "",
+              "default": "",
+              "doc": "MaxTreeDepth defaults to 256 on images that support Tree.",
               "name": "maxTreeDepth",
               "rules": [],
               "type": "integer",
               "validation": [
+                "Maximum: 4.294967295e+09",
                 "Minimum: 1"
               ]
             },
             {
-              "default": "1000",
-              "doc": "",
+              "default": "",
+              "doc": "DefaultTreeResults defaults to 1000 on images that support Tree.",
               "name": "defaultTreeResults",
               "rules": [],
               "type": "integer",
               "validation": [
+                "Maximum: 4.294967295e+09",
                 "Minimum: 1"
               ]
             },
             {
-              "default": "10000",
-              "doc": "",
+              "default": "",
+              "doc": "MaxTreeResults defaults to 10000 on images that support Tree.",
               "name": "maxTreeResults",
               "rules": [],
               "type": "integer",
               "validation": [
+                "Maximum: 4.294967295e+09",
                 "Minimum: 1"
               ]
             },

@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/samber/lo"
+	"golang.org/x/mod/semver"
 	"sigs.k8s.io/yaml"
 
 	telemetryv1alpha1 "github.com/pluralsh/telemetry/go/operator/api/v1alpha1"
@@ -30,6 +32,7 @@ const (
 	modeReader       = "reader"
 
 	defaultFlushIntervalSeconds int64 = 10
+	pseudoFSTreeMinVersion            = "v0.3.41"
 )
 
 type Credential struct {
@@ -216,7 +219,8 @@ func renderPseudoFS(pseudofs *telemetryv1alpha1.PseudoFS) (Result, error) {
 	if volume, bounded := resources.DataVolumeCapacity(pseudofs.Spec.Workload); bounded && blobCapacity > volume-volume/10 {
 		return Result{}, fmt.Errorf("blobs cacheCapacityBytes %d must leave ten percent of the %d byte data volume free", blobCapacity, volume)
 	}
-	search, err := renderPseudoFSSearchConfig(spec.Search)
+	version := lo.CoalesceOrEmpty(pseudofs.Spec.Version, pseudofs.Spec.Image.Tag)
+	search, err := renderPseudoFSSearchConfig(spec.Search, version)
 	if err != nil {
 		return Result{}, err
 	}
@@ -261,12 +265,8 @@ func renderPseudoFS(pseudofs *telemetryv1alpha1.PseudoFS) (Result, error) {
 	return Result{Data: map[string][]byte{PseudoFSKey: rendered}, Hash: hex.EncodeToString(sum[:])}, nil
 }
 
-func renderPseudoFSSearchConfig(spec telemetryv1alpha1.PseudoFSSearchSpec) (renderPseudoFSSearch, error) {
+func renderPseudoFSSearchConfig(spec telemetryv1alpha1.PseudoFSSearchSpec, version string) (renderPseudoFSSearch, error) {
 	search := renderPseudoFSSearch{
-		DefaultTreeDepth:         int64Value(spec.DefaultTreeDepth, 32),
-		MaxTreeDepth:             int64Value(spec.MaxTreeDepth, 256),
-		DefaultTreeResults:       int64Value(spec.DefaultTreeResults, 1000),
-		MaxTreeResults:           int64Value(spec.MaxTreeResults, 10000),
 		DefaultGlobResults:       int64Value(spec.DefaultGlobResults, 1000),
 		MaxGlobResults:           int64Value(spec.MaxGlobResults, 10000),
 		DefaultGrepMatches:       int64Value(spec.DefaultGrepMatches, 100),
@@ -278,13 +278,46 @@ func renderPseudoFSSearchConfig(spec telemetryv1alpha1.PseudoFSSearchSpec) (rend
 		MaxScannedEntries:        int64Value(spec.MaxScannedEntries, 1000000),
 		MaxGrepSeconds:           int32Value(spec.MaxGrepSeconds, 30),
 	}
+	// Unpinned images and non-semver tags are treated as Tree-capable.
+	normalizedVersion := "v" + strings.TrimPrefix(version, "v")
+	if semver.IsValid(normalizedVersion) && semver.Compare(normalizedVersion, pseudoFSTreeMinVersion) < 0 {
+		if spec.DefaultTreeDepth != nil || spec.MaxTreeDepth != nil || spec.DefaultTreeResults != nil || spec.MaxTreeResults != nil {
+			return renderPseudoFSSearch{}, fmt.Errorf("Tree search settings require PseudoFS %s or newer. Upgrade from %q or unset the Tree search fields", pseudoFSTreeMinVersion, version)
+		}
+	} else {
+		search.DefaultTreeDepth = lo.ToPtr(int64Value(spec.DefaultTreeDepth, 32))
+		search.MaxTreeDepth = lo.ToPtr(int64Value(spec.MaxTreeDepth, 256))
+		search.DefaultTreeResults = lo.ToPtr(int64Value(spec.DefaultTreeResults, 1000))
+		search.MaxTreeResults = lo.ToPtr(int64Value(spec.MaxTreeResults, 10000))
+	}
+	// These search limits are u32 in the server config.
+	for _, limit := range []struct {
+		name  string
+		value int64
+	}{
+		{"defaultTreeDepth", lo.FromPtr(search.DefaultTreeDepth)},
+		{"maxTreeDepth", lo.FromPtr(search.MaxTreeDepth)},
+		{"defaultTreeResults", lo.FromPtr(search.DefaultTreeResults)},
+		{"maxTreeResults", lo.FromPtr(search.MaxTreeResults)},
+		{"defaultGlobResults", search.DefaultGlobResults},
+		{"maxGlobResults", search.MaxGlobResults},
+		{"defaultGrepMatches", search.DefaultGrepMatches},
+		{"maxGrepMatches", search.MaxGrepMatches},
+		{"maxGrepContextLines", search.MaxGrepContextLines},
+		{"grepConcurrency", int64(search.GrepConcurrency)},
+		{"maxGrepSeconds", int64(search.MaxGrepSeconds)},
+	} {
+		if limit.value < 0 || limit.value > math.MaxUint32 {
+			return renderPseudoFSSearch{}, fmt.Errorf("search %s %d must be between 0 and %d", limit.name, limit.value, math.MaxUint32)
+		}
+	}
 	for _, limit := range []struct {
 		name         string
 		defaultValue int64
 		maxValue     int64
 	}{
-		{"TreeDepth", search.DefaultTreeDepth, search.MaxTreeDepth},
-		{"TreeResults", search.DefaultTreeResults, search.MaxTreeResults},
+		{"TreeDepth", lo.FromPtr(search.DefaultTreeDepth), lo.FromPtr(search.MaxTreeDepth)},
+		{"TreeResults", lo.FromPtr(search.DefaultTreeResults), lo.FromPtr(search.MaxTreeResults)},
 		{"GlobResults", search.DefaultGlobResults, search.MaxGlobResults},
 		{"GrepMatches", search.DefaultGrepMatches, search.MaxGrepMatches},
 		{"GrepFileSizeBytes", search.DefaultGrepFileSizeBytes, search.MaxGrepFileSizeBytes},
@@ -1243,20 +1276,20 @@ type renderPseudoFSBlobs struct {
 	GCGraceSeconds     int64  `json:"gc_grace_seconds"`
 }
 type renderPseudoFSSearch struct {
-	DefaultTreeDepth         int64 `json:"default_tree_depth"`
-	MaxTreeDepth             int64 `json:"max_tree_depth"`
-	DefaultTreeResults       int64 `json:"default_tree_results"`
-	MaxTreeResults           int64 `json:"max_tree_results"`
-	DefaultGlobResults       int64 `json:"default_glob_results"`
-	MaxGlobResults           int64 `json:"max_glob_results"`
-	DefaultGrepMatches       int64 `json:"default_grep_matches"`
-	MaxGrepMatches           int64 `json:"max_grep_matches"`
-	MaxGrepContextLines      int64 `json:"max_grep_context_lines"`
-	DefaultGrepFileSizeBytes int64 `json:"default_grep_file_size_bytes"`
-	MaxGrepFileSizeBytes     int64 `json:"max_grep_file_size_bytes"`
-	GrepConcurrency          int32 `json:"grep_concurrency"`
-	MaxScannedEntries        int64 `json:"max_scanned_entries"`
-	MaxGrepSeconds           int32 `json:"max_grep_seconds"`
+	DefaultTreeDepth         *int64 `json:"default_tree_depth,omitempty"`
+	MaxTreeDepth             *int64 `json:"max_tree_depth,omitempty"`
+	DefaultTreeResults       *int64 `json:"default_tree_results,omitempty"`
+	MaxTreeResults           *int64 `json:"max_tree_results,omitempty"`
+	DefaultGlobResults       int64  `json:"default_glob_results"`
+	MaxGlobResults           int64  `json:"max_glob_results"`
+	DefaultGrepMatches       int64  `json:"default_grep_matches"`
+	MaxGrepMatches           int64  `json:"max_grep_matches"`
+	MaxGrepContextLines      int64  `json:"max_grep_context_lines"`
+	DefaultGrepFileSizeBytes int64  `json:"default_grep_file_size_bytes"`
+	MaxGrepFileSizeBytes     int64  `json:"max_grep_file_size_bytes"`
+	GrepConcurrency          int32  `json:"grep_concurrency"`
+	MaxScannedEntries        int64  `json:"max_scanned_entries"`
+	MaxGrepSeconds           int32  `json:"max_grep_seconds"`
 }
 type renderTracesPage struct {
 	TargetSizeBytes int64 `json:"target_size_bytes"`

@@ -130,6 +130,7 @@ spec:
                     description: |-
                       PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
                       limit unset use its default; larger requested values are capped.
+                      The operator applies Tree defaults when the PseudoFS image supports Tree.
                     properties:
                       defaultGlobResults:
                         default: 1000
@@ -147,13 +148,17 @@ spec:
                         minimum: 1
                         type: integer
                       defaultTreeDepth:
-                        default: 32
+                        description: DefaultTreeDepth defaults to 32 on images that
+                          support Tree.
                         format: int64
+                        maximum: 4294967295
                         minimum: 1
                         type: integer
                       defaultTreeResults:
-                        default: 1000
+                        description: DefaultTreeResults defaults to 1000 on images
+                          that support Tree.
                         format: int64
+                        maximum: 4294967295
                         minimum: 1
                         type: integer
                       grepConcurrency:
@@ -200,13 +205,17 @@ spec:
                         minimum: 1
                         type: integer
                       maxTreeDepth:
-                        default: 256
+                        description: MaxTreeDepth defaults to 256 on images that support
+                          Tree.
                         format: int64
+                        maximum: 4294967295
                         minimum: 1
                         type: integer
                       maxTreeResults:
-                        default: 10000
+                        description: MaxTreeResults defaults to 10000 on images that
+                          support Tree.
                         format: int64
+                        maximum: 4294967295
                         minimum: 1
                         type: integer
                     type: object

@@ -1093,6 +1093,7 @@ _Appears in:_
 
 PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
 limit unset use its default; larger requested values are capped.
+The operator applies Tree defaults when the PseudoFS image supports Tree.
 
 
 
@@ -1101,10 +1102,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `defaultTreeDepth` _integer_ |  | 32 | Minimum: 1 <br /> |
-| `maxTreeDepth` _integer_ |  | 256 | Minimum: 1 <br /> |
-| `defaultTreeResults` _integer_ |  | 1000 | Minimum: 1 <br /> |
-| `maxTreeResults` _integer_ |  | 10000 | Minimum: 1 <br /> |
+| `defaultTreeDepth` _integer_ | DefaultTreeDepth defaults to 32 on images that support Tree. |  | Maximum: 4.294967295e+09 <br />Minimum: 1 <br /> |
+| `maxTreeDepth` _integer_ | MaxTreeDepth defaults to 256 on images that support Tree. |  | Maximum: 4.294967295e+09 <br />Minimum: 1 <br /> |
+| `defaultTreeResults` _integer_ | DefaultTreeResults defaults to 1000 on images that support Tree. |  | Maximum: 4.294967295e+09 <br />Minimum: 1 <br /> |
+| `maxTreeResults` _integer_ | MaxTreeResults defaults to 10000 on images that support Tree. |  | Maximum: 4.294967295e+09 <br />Minimum: 1 <br /> |
 | `defaultGlobResults` _integer_ |  | 1000 | Minimum: 1 <br /> |
 | `maxGlobResults` _integer_ |  | 10000 | Minimum: 1 <br /> |
 | `defaultGrepMatches` _integer_ |  | 100 | Minimum: 1 <br /> |

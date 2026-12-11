@@ -72,23 +72,28 @@ type PseudoFSBlobsSpec struct {
 
 // PseudoFSSearchSpec bounds Tree, Glob, and Grep requests. Requests that leave a
 // limit unset use its default; larger requested values are capped.
+// The operator applies Tree defaults when the PseudoFS image supports Tree.
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultTreeDepth) || !has(self.maxTreeDepth) || self.defaultTreeDepth <= self.maxTreeDepth",message="defaultTreeDepth must not exceed maxTreeDepth"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultTreeResults) || !has(self.maxTreeResults) || self.defaultTreeResults <= self.maxTreeResults",message="defaultTreeResults must not exceed maxTreeResults"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGlobResults) || !has(self.maxGlobResults) || self.defaultGlobResults <= self.maxGlobResults",message="defaultGlobResults must not exceed maxGlobResults"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGrepMatches) || !has(self.maxGrepMatches) || self.defaultGrepMatches <= self.maxGrepMatches",message="defaultGrepMatches must not exceed maxGrepMatches"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGrepFileSizeBytes) || !has(self.maxGrepFileSizeBytes) || self.defaultGrepFileSizeBytes <= self.maxGrepFileSizeBytes",message="defaultGrepFileSizeBytes must not exceed maxGrepFileSizeBytes"
 type PseudoFSSearchSpec struct {
+	// DefaultTreeDepth defaults to 32 on images that support Tree.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=32
+	// +kubebuilder:validation:Maximum=4294967295
 	DefaultTreeDepth *int64 `json:"defaultTreeDepth,omitempty"`
+	// MaxTreeDepth defaults to 256 on images that support Tree.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=256
+	// +kubebuilder:validation:Maximum=4294967295
 	MaxTreeDepth *int64 `json:"maxTreeDepth,omitempty"`
+	// DefaultTreeResults defaults to 1000 on images that support Tree.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=1000
+	// +kubebuilder:validation:Maximum=4294967295
 	DefaultTreeResults *int64 `json:"defaultTreeResults,omitempty"`
+	// MaxTreeResults defaults to 10000 on images that support Tree.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=10000
+	// +kubebuilder:validation:Maximum=4294967295
 	MaxTreeResults *int64 `json:"maxTreeResults,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=1000
