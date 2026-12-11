@@ -32,6 +32,10 @@ const BOUND_BATCH_BLOCKS: u32 = 64;
 /// Most decode budget one batch is charged, short of a single block that
 /// needs more.
 const BOUND_BATCH_BYTES: u64 = 8 << 20;
+/// Batches of one object read at once.
+const BOUND_BATCH_CONCURRENCY: usize = 8;
+/// Objects indexed at once.
+const OBJECTS_AT_ONCE: usize = 4;
 
 impl LogDb {
     /// Indexes the objects of segments that have long runs and no block
@@ -57,6 +61,19 @@ impl LogDb {
                 .lock()
                 .expect("block index cache poisoned")
                 .retain(|key| live.contains(key));
+        }
+        {
+            let done = self
+                .block_indexed
+                .lock()
+                .expect("block index cache poisoned");
+            let pending = segments
+                .iter()
+                .filter(|(namespace, segment)| !done.contains(&(namespace.clone(), *segment)))
+                .count();
+            // Segments that may still hold objects to index; zero once the
+            // backlog is worked off.
+            ::metrics::gauge!("logs_block_index_pending_segments").set(pending as f64);
         }
         let mut indexed = 0;
         for (namespace, segment) in segments {
@@ -130,33 +147,23 @@ impl LogDb {
         let remaining = needed.len().saturating_sub(limit);
         let mut ops = Vec::new();
         let mut indexed = 0;
-        for (object, stored) in needed.into_iter().take(limit) {
-            let bounds = self
-                .object_bounds(namespace, segment, object, &stored)
+        let needed = needed.into_iter().take(limit).collect::<Vec<_>>();
+        for wave in needed.chunks(OBJECTS_AT_ONCE) {
+            // A backlog is worked off beside ingest, never ahead of it.
+            self.admission
+                .yield_to_ingest(common::storage::admission::COPY_YIELD_WAIT)
+                .await;
+            let written =
+                futures::future::try_join_all(wave.iter().map(|(object, stored)| {
+                    self.object_index(namespace, segment, *object, stored)
+                }))
                 .await?;
-            let index = block_index_of(&stored, &bounds)?;
-            // A merge may have replaced the object since it was listed;
-            // its records are gone or going, so an index would only linger.
-            if self
-                .storage
-                .get(directory_key(namespace, segment, object))
-                .await?
-                .is_none()
-            {
-                continue;
-            }
-            let ttl = match stored.expires_at_unix_ms {
-                Some(expires) => Ttl::ExpireAt(i64::try_from(expires).unwrap_or(i64::MAX)),
-                None => Ttl::NoExpiry,
-            };
-            ops.push(RecordOp::put_with_ttl(
-                block_index_key(namespace, segment, object),
-                encode_block_bounds(&index)?,
-                ttl,
-            ));
-            indexed += 1;
-            if ops.len() == INDEX_WRITE_BATCH {
-                writer.apply(std::mem::take(&mut ops)).await?;
+            for op in written.into_iter().flatten() {
+                ops.push(op);
+                indexed += 1;
+                if ops.len() == INDEX_WRITE_BATCH {
+                    writer.apply(std::mem::take(&mut ops)).await?;
+                }
             }
         }
         if !ops.is_empty() {
@@ -172,9 +179,42 @@ impl LogDb {
         Ok(indexed)
     }
 
-    /// The bounds of every block of `object`, read and summarized a batch at
-    /// a time: each batch holds the decode budget for its block headers, as
-    /// a read of them would, and is summarized off the async workers.
+    /// The write of `object`'s block index, from the headers of its blocks;
+    /// `None` when a merge has replaced it since it was listed, as its
+    /// records are gone or going and an index would only linger.
+    async fn object_index(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        object: ObjectRef,
+        stored: &StoredObject,
+    ) -> Result<Option<RecordOp>> {
+        let bounds = self
+            .object_bounds(namespace, segment, object, stored)
+            .await?;
+        let index = block_index_of(stored, &bounds)?;
+        if self
+            .storage
+            .get(directory_key(namespace, segment, object))
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let ttl = match stored.expires_at_unix_ms {
+            Some(expires) => Ttl::ExpireAt(i64::try_from(expires).unwrap_or(i64::MAX)),
+            None => Ttl::NoExpiry,
+        };
+        Ok(Some(RecordOp::put_with_ttl(
+            block_index_key(namespace, segment, object),
+            encode_block_bounds(&index)?,
+            ttl,
+        )))
+    }
+
+    /// The bounds of every block of `object`, from their headers, read in
+    /// batches a few at a time so that an object costs a round trip or two
+    /// rather than one per batch.
     async fn object_bounds(
         &self,
         namespace: &Namespace,
@@ -182,36 +222,58 @@ impl LogDb {
         object: ObjectRef,
         stored: &StoredObject,
     ) -> Result<Vec<BlockBound>> {
-        let costs = header_costs(stored);
-        let mut bounds = Vec::with_capacity(costs.len());
-        for batch in bound_batches(&costs) {
-            let charge = costs[batch.start as usize..batch.end as usize]
-                .iter()
-                .sum::<u64>();
-            let _permit = self.memory.decode(charge).await?;
-            let blocks = read_blocks(
-                self.storage.as_ref(),
-                namespace,
-                segment,
-                object,
-                batch,
-                ReadNeeds { lines: false },
-                ReadHints::default(),
+        let batches = bound_batches(&header_costs(stored));
+        let mut bounds = Vec::with_capacity(stored.blocks() as usize);
+        for wave in batches.chunks(BOUND_BATCH_CONCURRENCY) {
+            let read = futures::future::try_join_all(
+                wave.iter()
+                    .map(|batch| self.batch_bounds(namespace, segment, object, batch.clone())),
             )
             .await?;
-            let summarized = tokio::task::spawn_blocking(move || {
-                blocks.iter().map(Block::bound).collect::<Result<Vec<_>>>()
-            })
-            .await
-            .map_err(|error| Error::Invalid(format!("block index task failed: {error}")))??;
-            bounds.extend(summarized);
+            bounds.extend(read.into_iter().flatten());
         }
         Ok(bounds)
     }
+
+    /// The bounds of the blocks `batch` of `object`. Their headers are
+    /// fetched first, then held in the decode budget for exactly what
+    /// decoding them takes, which each header records, while they are
+    /// summarized off the async workers. What is fetched before it is
+    /// charged is one batch's stored headers, a fraction of what they
+    /// decode to.
+    async fn batch_bounds(
+        &self,
+        namespace: &Namespace,
+        segment: SegmentId,
+        object: ObjectRef,
+        batch: std::ops::Range<u32>,
+    ) -> Result<Vec<BlockBound>> {
+        let blocks = read_blocks(
+            self.storage.as_ref(),
+            namespace,
+            segment,
+            object,
+            batch,
+            ReadNeeds { lines: false },
+            ReadHints::default(),
+        )
+        .await?;
+        let charge = blocks
+            .iter()
+            .map(|block| block.resident_len().map(|len| len as u64))
+            .sum::<Result<u64>>()?;
+        let _permit = self.memory.decode(charge).await?;
+        tokio::task::spawn_blocking(move || {
+            blocks.iter().map(Block::bound).collect::<Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|error| Error::Invalid(format!("block index task failed: {error}")))?
+    }
 }
 
-/// What decoding each block's header costs, as reads charge it: twice its
-/// share of its run's encoded bytes.
+/// An upper bound on what decoding each block's header takes, for sizing
+/// batches before the headers are read: twice its share of its run's
+/// encoded bytes, which count its lines too.
 fn header_costs(stored: &StoredObject) -> Vec<u64> {
     stored
         .runs

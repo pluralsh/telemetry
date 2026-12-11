@@ -369,12 +369,21 @@ index never needs more pages than reading the objects whole.
 
 Objects written before block indexes have none. Compatibility is a
 requirement, so nothing about them changes: reads of them are unchanged, and
-a writer's block index pass (every `summary_interval_seconds`, newest segment
-first, up to 64 objects a pass, noted by `logs_block_indexes_backfilled_total`
-and `logs_block_index_passes_total`) reads the block meta of each such object
-once and writes its index. It reads an object's blocks in batches of at most
-64 blocks or 8 MiB of the decode budget, each charged to the budget as a read
-of them is, and summarizes them off the async workers. `logs_block_index_lookups_total` counts, by
+a writer backfills their indexes: every `summary_interval_seconds` it runs
+passes of up to 64 objects back to back, newest segment first, until one
+finds nothing left, so a backlog drains in one go rather than a pass an
+interval. It reads the block meta of each such object once and writes its
+index, four objects at a time, yielding to ingest between them. An object's
+headers are read in batches of at most 64 blocks, eight batches at once,
+each charged to the decode budget for exactly what it decodes to once
+fetched, and summarized off the async workers.
+`logs_block_indexes_backfilled_total` counts objects indexed,
+`logs_block_index_passes_total` passes by `outcome`, and
+`logs_block_index_pending_segments` the segments that may still hold objects
+to index, zero once the backlog is worked off. Until an object is indexed,
+reads of its long runs read them whole, and charge the decode budget for
+all of it, so a list over old data deep in a rolled-up day holds far more
+of the budget than it will once indexed. `logs_block_index_lookups_total` counts, by
 `result` (`used`, `counted`, `missing`, `mismatch`, `unreadable`), the runs
 that reads planned with an index or without. The record type is new and the
 key and extractor versions are unchanged: an older server never scans the type
