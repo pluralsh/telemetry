@@ -3407,7 +3407,12 @@ async fn profile_decode_burst() {
             let window = var("PROFILE_BURST_WINDOW_MIN", 360) * 60 * SECOND;
             let ago = var("PROFILE_BURST_AGO_MIN", 10) * 60 * SECOND;
             let request = QueryRequest {
-                query: format!(r#"{{cluster="{}"}}"#, clusters[index % 3]),
+                // `PROFILE_BURST_CLUSTER` lists that one cluster in every view.
+                query: format!(
+                    r#"{{cluster="{}"}}"#,
+                    std::env::var("PROFILE_BURST_CLUSTER")
+                        .unwrap_or_else(|_| clusters[index % 3].to_owned())
+                ),
                 start_ns: end - window - ago + (index as i64) * 20 * SECOND,
                 end_ns: end - ago + (index as i64) * 20 * SECOND,
                 step_ns: None,
