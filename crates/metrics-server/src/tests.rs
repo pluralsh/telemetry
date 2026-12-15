@@ -380,16 +380,6 @@ async fn posts_accept_url_params_with_empty_or_mixed_bodies() {
             "query=1&start=1".to_owned(),
             "end=2&step=1",
         ),
-        (
-            "/read/ns/alpha/api/v1/series",
-            "match%5B%5D=up".to_owned(),
-            "match%5B%5D=process_start_time_seconds",
-        ),
-        (
-            "/read/ns/alpha/api/v1/series",
-            "match%5B%5D=up".to_owned(),
-            "",
-        ),
     ] {
         let response = app
             .clone()
@@ -402,6 +392,73 @@ async fn posts_accept_url_params_with_empty_or_mixed_bodies() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}?{query}");
+    }
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn series_posts_merge_match_selectors_from_url_and_body() {
+    let mut config = test_config(ServerMode::Standalone);
+    config.sharding.shards = 1;
+    config.write.durability = Durability::Written;
+    let state = AppState::open(config).await.unwrap();
+    let app = router(state.clone());
+    let write = app
+        .clone()
+        .oneshot(
+            HttpRequest::post("/write/ns/alpha/v1/metrics")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+                      {"name": "series_one", "gauge": {"dataPoints": [
+                        {"timeUnixNano": "1700000000000000000", "asInt": "1"}]}},
+                      {"name": "series_two", "gauge": {"dataPoints": [
+                        {"timeUnixNano": "1700000000000000000", "asInt": "2"}]}}
+                    ]}]}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.status(), StatusCode::OK);
+
+    let range = "start=2023-11-14T22:13:00Z&end=2023-11-14T22:14:00Z";
+    // (URL query, form body): every split must return both series.
+    for (query, body) in [
+        (
+            format!("match%5B%5D=series_one&match%5B%5D=series_two&{range}"),
+            String::new(),
+        ),
+        (
+            format!("match%5B%5D=series_one&{range}"),
+            "match%5B%5D=series_two".to_owned(),
+        ),
+        (
+            String::new(),
+            format!("match%5B%5D=series_one&match%5B%5D=series_two&{range}"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::post(format!("/read/ns/alpha/api/v1/series?{query}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{query} | {body}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut names: Vec<_> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|series| series["__name__"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["series_one", "series_two"], "{query} | {body}");
     }
     state.shutdown().await.unwrap();
 }
