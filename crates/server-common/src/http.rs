@@ -1,5 +1,6 @@
 //! HTTP error responses and request helpers shared by the product servers.
 
+use std::borrow::Cow;
 use std::fmt::Display;
 
 use axum::{
@@ -202,6 +203,25 @@ pub fn content_type(headers: &HeaderMap) -> Option<&str> {
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 /// Default cap on a write request body after gzip or snappy decoding.
 pub const DEFAULT_MAX_DECODED_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+
+/// Combines a POST's URL query string with its form body, as Prometheus, Loki
+/// and Tempo clients expect: parameters may arrive in either place (vmalert
+/// sends them in the URL with an empty body). Repeated keys keep both values.
+/// Borrows when only one source has data, so large body-only forms aren't copied.
+pub fn merge_query_and_form<'a>(raw_query: Option<&'a str>, body: &'a [u8]) -> Cow<'a, [u8]> {
+    let query = raw_query.unwrap_or_default().as_bytes();
+    if query.is_empty() {
+        return Cow::Borrowed(body);
+    }
+    if body.is_empty() {
+        return Cow::Borrowed(query);
+    }
+    let mut merged = Vec::with_capacity(query.len() + body.len() + 1);
+    merged.extend_from_slice(query);
+    merged.push(b'&');
+    merged.extend_from_slice(body);
+    Cow::Owned(merged)
+}
 
 /// Rejects request bodies larger than `limit` bytes with 413.
 pub fn check_size(size: usize, limit: usize) -> Result<(), ApiError> {
@@ -451,6 +471,18 @@ mod tests {
             check_snappy_size(&bomb, 1 << 20).unwrap_err().status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn merge_query_and_form_joins_both_sources() {
+        assert_eq!(&*merge_query_and_form(None, b""), b"");
+        assert_eq!(&*merge_query_and_form(Some("a=1"), b""), b"a=1");
+        assert_eq!(&*merge_query_and_form(None, b"b=2"), b"b=2");
+        assert!(matches!(
+            merge_query_and_form(None, b"b=2"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(&*merge_query_and_form(Some("a=1"), b"b=2"), b"a=1&b=2");
     }
 
     #[test]

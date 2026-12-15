@@ -24,7 +24,9 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use server_common::auth::{Permission, authorize};
-use server_common::http::{check_content_encoding, check_snappy_size, content_type};
+use server_common::http::{
+    check_content_encoding, check_snappy_size, content_type, merge_query_and_form,
+};
 use tower_http::compression::CompressionLayer;
 
 use crate::{config::ServerMode, state::AppState};
@@ -229,9 +231,11 @@ async fn query_form(
     State(state): State<AppState>,
     Path(namespace): Path<String>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let params = serde_html_form::from_bytes(&body).map_err(ApiError::bad_request)?;
+    let params = serde_html_form::from_bytes(&merge_query_and_form(raw.as_deref(), &body))
+        .map_err(ApiError::bad_request)?;
     execute_query(state, namespace, headers, params).await
 }
 
@@ -282,9 +286,11 @@ async fn query_range_form(
     State(state): State<AppState>,
     Path(namespace): Path<String>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let params = serde_html_form::from_bytes(&body).map_err(ApiError::bad_request)?;
+    let params = serde_html_form::from_bytes(&merge_query_and_form(raw.as_deref(), &body))
+        .map_err(ApiError::bad_request)?;
     execute_query_range(state, namespace, headers, params).await
 }
 
@@ -341,9 +347,11 @@ async fn series_form(
     State(state): State<AppState>,
     Path(namespace): Path<String>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let params = serde_html_form::from_bytes(&body).map_err(ApiError::bad_request)?;
+    let params = serde_html_form::from_bytes(&merge_query_and_form(raw.as_deref(), &body))
+        .map_err(ApiError::bad_request)?;
     execute_series(state, namespace, headers, params).await
 }
 

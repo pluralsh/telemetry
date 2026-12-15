@@ -1210,6 +1210,78 @@ async fn post_forms_and_all_loki_result_shapes_are_supported() {
     state.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn posts_accept_url_params_with_empty_or_mixed_bodies() {
+    let state = state(vec![namespace("tenant")]).await;
+    push(
+        &state,
+        "tenant",
+        json!({"streams":[{"stream":{"app":"api"},"values":[["1000000000","one"]]}]}),
+    )
+    .await;
+    // (path, URL query string, form body, expected resultType)
+    let cases = [
+        (
+            "/read/ns/tenant/loki/api/v1/query",
+            "query=count_over_time%28%7Bapp%3D%22api%22%7D%5B5s%5D%29%0A%3E+0&time=3",
+            "",
+            "vector",
+        ),
+        (
+            "/read/ns/tenant/loki/api/v1/query",
+            "query=1",
+            "time=3",
+            "scalar",
+        ),
+        (
+            "/read/ns/tenant/loki/api/v1/query_range",
+            "query=count_over_time%28%7Bapp%3D%22api%22%7D%5B5s%5D%29&start=1&end=3&step=1",
+            "",
+            "matrix",
+        ),
+        (
+            "/read/ns/tenant/loki/api/v1/query_range",
+            "query=%7Bapp%3D%22api%22%7D",
+            "start=0&end=3&direction=forward",
+            "streams",
+        ),
+    ];
+    for (path, query, body, expected) in cases {
+        let response = router(state.clone())
+            .oneshot(
+                Request::post(format!("{path}?{query}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}?{query}");
+        let body = response_json(response).await;
+        assert_eq!(body["data"]["resultType"], expected, "{path}?{query}");
+    }
+    for (query, body) in [
+        ("match%5B%5D=%7Bapp%3D%22api%22%7D&start=0&end=3", ""),
+        ("match%5B%5D=%7Bapp%3D%22api%22%7D", "start=0&end=3"),
+    ] {
+        let response = router(state.clone())
+            .oneshot(
+                Request::post(format!("/read/ns/tenant/loki/api/v1/series?{query}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(response).await,
+            json!({"status":"success","data":[{"app":"api"}]}),
+            "{query} | {body}"
+        );
+    }
+    state.shutdown().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn gzip_loki_json_and_visibility_flush_make_writes_queryable() {
     let state = state_with_flush_interval(vec![namespace("tenant")], 1).await;

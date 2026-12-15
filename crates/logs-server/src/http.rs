@@ -1,5 +1,6 @@
 use server_common::http::{
-    check_content_encoding, check_size, content_type, snappy_decoded_len, unsnappy_bounded,
+    check_content_encoding, check_size, content_type, merge_query_and_form, snappy_decoded_len,
+    unsnappy_bounded,
 };
 use std::collections::BTreeMap;
 
@@ -170,10 +171,12 @@ async fn query_post(
     State(state): State<AppState>,
     Path(namespace): Path<String>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Result<Json<LokiResponse>, ApiError> {
     check_size(body.len(), state.config.request.max_request_bytes)?;
-    let params = serde_html_form::from_bytes(&body).map_err(ApiError::bad_request)?;
+    let params = serde_html_form::from_bytes(&merge_query_and_form(raw.as_deref(), &body))
+        .map_err(ApiError::bad_request)?;
     execute_query(state, namespace, headers, params).await
 }
 
@@ -213,10 +216,12 @@ async fn query_range_post(
     State(state): State<AppState>,
     Path(namespace): Path<String>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Result<Json<LokiResponse>, ApiError> {
     check_size(body.len(), state.config.request.max_request_bytes)?;
-    let params = serde_html_form::from_bytes(&body).map_err(ApiError::bad_request)?;
+    let params = serde_html_form::from_bytes(&merge_query_and_form(raw.as_deref(), &body))
+        .map_err(ApiError::bad_request)?;
     execute_query_range(state, namespace, headers, params).await
 }
 
@@ -322,10 +327,12 @@ async fn series_post(
     State(state): State<AppState>,
     Path(namespace): Path<String>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     check_size(body.len(), state.config.request.max_request_bytes)?;
-    let params = serde_html_form::from_bytes(&body).map_err(ApiError::bad_request)?;
+    let params = serde_html_form::from_bytes(&merge_query_and_form(raw.as_deref(), &body))
+        .map_err(ApiError::bad_request)?;
     execute_series(state, namespace, headers, params).await
 }
 

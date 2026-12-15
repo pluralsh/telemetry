@@ -358,6 +358,112 @@ async fn query_range_and_series_accept_form_posts() {
 }
 
 #[tokio::test]
+async fn posts_accept_url_params_with_empty_or_mixed_bodies() {
+    // vmalert POSTs with every parameter in the URL and no body.
+    let vmalert_query = "sum%28rate%28container_cpu_usage_seconds_total%7Bnamespace%3D%22a%22%2Ccontainer%21%3D%22%22%7D%5B5m%5D%29%29%0A%2F%0Asum%28kube_resourcequota%7Btype%3D%22hard%22%7D%29%0A%3E+0.8%0A";
+    let state = live_standalone_state().await;
+    let app = router(state.clone());
+    for (path, query, body) in [
+        (
+            "/read/ns/alpha/api/v1/query",
+            format!("query={vmalert_query}&step=300s&time=2026-12-15T15%3A15%3A00Z"),
+            "",
+        ),
+        (
+            "/read/ns/alpha/api/v1/query_range",
+            format!("query={vmalert_query}&start=1&end=2&step=1"),
+            "",
+        ),
+        ("/read/ns/alpha/api/v1/query", "query=1".to_owned(), ""),
+        (
+            "/read/ns/alpha/api/v1/query_range",
+            "query=1&start=1".to_owned(),
+            "end=2&step=1",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::post(format!("{path}?{query}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}?{query}");
+    }
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn series_posts_merge_match_selectors_from_url_and_body() {
+    let mut config = test_config(ServerMode::Standalone);
+    config.sharding.shards = 1;
+    config.write.durability = Durability::Written;
+    let state = AppState::open(config).await.unwrap();
+    let app = router(state.clone());
+    let write = app
+        .clone()
+        .oneshot(
+            HttpRequest::post("/write/ns/alpha/v1/metrics")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+                      {"name": "series_one", "gauge": {"dataPoints": [
+                        {"timeUnixNano": "1700000000000000000", "asInt": "1"}]}},
+                      {"name": "series_two", "gauge": {"dataPoints": [
+                        {"timeUnixNano": "1700000000000000000", "asInt": "2"}]}}
+                    ]}]}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.status(), StatusCode::OK);
+
+    let range = "start=2023-11-14T22:13:00Z&end=2023-11-14T22:14:00Z";
+    // (URL query, form body): every split must return both series.
+    for (query, body) in [
+        (
+            format!("match%5B%5D=series_one&match%5B%5D=series_two&{range}"),
+            String::new(),
+        ),
+        (
+            format!("match%5B%5D=series_one&{range}"),
+            "match%5B%5D=series_two".to_owned(),
+        ),
+        (
+            String::new(),
+            format!("match%5B%5D=series_one&match%5B%5D=series_two&{range}"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::post(format!("/read/ns/alpha/api/v1/series?{query}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{query} | {body}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut names: Vec<_> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|series| series["__name__"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["series_one", "series_two"], "{query} | {body}");
+    }
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn form_posts_preserve_read_auth() {
     let mut config = test_config(ServerMode::Standalone);
     config.sharding.shards = 1;
