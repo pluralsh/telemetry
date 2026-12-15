@@ -358,6 +358,55 @@ async fn query_range_and_series_accept_form_posts() {
 }
 
 #[tokio::test]
+async fn posts_accept_url_params_with_empty_or_mixed_bodies() {
+    // vmalert POSTs with every parameter in the URL and no body.
+    let vmalert_query = "sum%28rate%28container_cpu_usage_seconds_total%7Bnamespace%3D%22a%22%2Ccontainer%21%3D%22%22%7D%5B5m%5D%29%29%0A%2F%0Asum%28kube_resourcequota%7Btype%3D%22hard%22%7D%29%0A%3E+0.8%0A";
+    let state = live_standalone_state().await;
+    let app = router(state.clone());
+    for (path, query, body) in [
+        (
+            "/read/ns/alpha/api/v1/query",
+            format!("query={vmalert_query}&step=300s&time=2026-12-15T15%3A15%3A00Z"),
+            "",
+        ),
+        (
+            "/read/ns/alpha/api/v1/query_range",
+            format!("query={vmalert_query}&start=1&end=2&step=1"),
+            "",
+        ),
+        ("/read/ns/alpha/api/v1/query", "query=1".to_owned(), ""),
+        (
+            "/read/ns/alpha/api/v1/query_range",
+            "query=1&start=1".to_owned(),
+            "end=2&step=1",
+        ),
+        (
+            "/read/ns/alpha/api/v1/series",
+            "match%5B%5D=up".to_owned(),
+            "match%5B%5D=process_start_time_seconds",
+        ),
+        (
+            "/read/ns/alpha/api/v1/series",
+            "match%5B%5D=up".to_owned(),
+            "",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::post(format!("{path}?{query}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}?{query}");
+    }
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn form_posts_preserve_read_auth() {
     let mut config = test_config(ServerMode::Standalone);
     config.sharding.shards = 1;
