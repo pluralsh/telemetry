@@ -292,6 +292,9 @@ class Client:
     def op_rmdir(self, op: dict[str, Any]) -> dict[str, Any]:
         return self._mutation("Rmdir", op)
 
+    def op_delete(self, op: dict[str, Any]) -> dict[str, Any]:
+        return self._mutation("Delete", op)
+
     def op_rename(self, op: dict[str, Any]) -> dict[str, Any]:
         reply = self._unary(
             "Rename",

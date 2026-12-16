@@ -70,6 +70,23 @@ def test_model_tracks_writes_renames_and_errors() -> None:
     assert model.execute({"op": "stat", "tenant": "t", "path": "/z/c.txt"})["size"] == 6
 
 
+def test_model_deletes_trees_but_never_the_root() -> None:
+    model = Model(Limits())
+    _write(model, "/a/b/c.txt", "hello\n")
+    _write(model, "/keep.txt", "kept\n")
+    for root in ("/", "", "/a/.."):
+        result = model.execute({"op": "delete", "tenant": "t", "path": root})
+        assert result["error"]["kind"] == "root_operation"
+    result = model.execute({"op": "delete", "tenant": "t", "path": "/missing"})
+    assert result["error"]["kind"] == "not_found"
+    assert model.execute({"op": "delete", "tenant": "t", "path": "/a"}) == {}
+    assert model.execute({"op": "exists", "tenant": "t", "path": "/a"}) == {
+        "value": False
+    }
+    assert model.execute({"op": "delete", "tenant": "t", "path": "/keep.txt"}) == {}
+    assert model.execute({"op": "iterdir", "tenant": "t", "path": "/"})["entries"] == []
+
+
 def test_glob_matches_in_walk_order_and_honors_escapes() -> None:
     model = Model(Limits())
     for path in ("/d/x.txt", "/d/sub/y.txt", "/d/star*", "/d/stars"):

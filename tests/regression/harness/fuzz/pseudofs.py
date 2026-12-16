@@ -801,6 +801,7 @@ class PseudofsFuzz(FuzzProduct):
                     (1.5, "unlink"),
                     (1.0, "mkdir"),
                     (1.0, "rmdir"),
+                    (0.5, "delete"),
                     (1.5, "invalid"),
                 ),
             )
@@ -850,6 +851,14 @@ class PseudofsFuzz(FuzzProduct):
                 )
             elif action == "rmdir" and len(directories) > 1:
                 planner.add({"op": "rmdir", "path": rng.choice(directories[1:])})
+            elif action == "delete" and (files or len(directories) > 1):
+                planner.add(
+                    {
+                        "op": "delete",
+                        "path": rng.choice(files + directories[1:]),
+                        "durability": weighted(rng, DURABILITIES),
+                    }
+                )
             else:
                 planner.add(self._invalid_op(rng, files, directories))
 
@@ -864,6 +873,8 @@ class PseudofsFuzz(FuzzProduct):
             {"op": "mkdir", "path": join(file, "child"), "parents": True},
             {"op": "rmdir", "path": file},
             {"op": "rmdir", "path": "/"},
+            {"op": "delete", "path": rng.choice(("/", "", "/x/.."))},
+            {"op": "delete", "path": "/nope/missing.txt"},
             {"op": "unlink", "path": directory},
             {"op": "unlink", "path": "/nope/missing.txt"},
             {"op": "write", "path": directory, "content": Spec("text", 1, 10).dump()},
@@ -1245,6 +1256,7 @@ class PseudofsFuzz(FuzzProduct):
                 (2.0, "rename"),
                 (1.5, "unlink"),
                 (1.0, "rmdir"),
+                (0.5, "delete"),
                 (1.0, "open"),
             ),
         )
@@ -1268,6 +1280,7 @@ class PseudofsFuzz(FuzzProduct):
             "rename",
             "unlink",
             "rmdir",
+            "delete",
             "open",
         )
         return Case(
@@ -1510,6 +1523,7 @@ class PseudofsFuzz(FuzzProduct):
             {"op": "stat", "path": path + "\x00"},
             {"op": "unlink", "path": "/"},
             {"op": "rmdir", "path": "/"},
+            {"op": "delete", "path": "/"},
             {"op": "rename", "source": "/", "target": "/x"},
             {"op": "iterdir", "path": "/../.."},
             {"op": "glob", "pattern": "/x", "tenant": "bad tenant"},
@@ -1610,6 +1624,15 @@ class PseudofsFuzz(FuzzProduct):
             rng.choice(empty) if empty and chance(rng, 0.7) else rng.choice(directories)
         )
         return {"op": "rmdir", "path": path}, "rmdir"
+
+    def _case_delete(self, rng, tenant, files, directories):
+        candidates = files + directories[1:]
+        path = rng.choice(candidates) if candidates else "/missing"
+        return {
+            "op": "delete",
+            "path": path,
+            "durability": weighted(rng, DURABILITIES[:3]),
+        }, "delete"
 
     def _case_open(self, rng, tenant, files, directories):
         path = (

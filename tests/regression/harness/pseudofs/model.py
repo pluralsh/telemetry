@@ -824,6 +824,18 @@ class Model:
         del parent.children[name]
         return {}
 
+    def op_delete(self, op: dict[str, Any]) -> dict[str, Any]:
+        normalized = normalize(op["path"])
+        root = self.root(op["tenant"])
+        if normalized == "/":
+            raise FsError("root_operation", "/")
+        self._resolve(root, normalized)
+        parent_path, name = parent_and_name(normalized)
+        parent = self._resolve(root, parent_path)
+        assert isinstance(parent, Dir)
+        del parent.children[name]
+        return {}
+
     def op_iterdir(self, op: dict[str, Any]) -> dict[str, Any]:
         normalized = normalize(op["path"])
         root = self.root(op["tenant"])

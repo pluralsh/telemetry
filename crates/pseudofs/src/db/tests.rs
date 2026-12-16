@@ -1272,3 +1272,159 @@ async fn grep_finds_lines_with_context_across_chunk_boundaries() {
         Err(Error::NotFound(_))
     ));
 }
+
+/// Every record stored for `tenant`, in any family.
+async fn tenant_keys(fs: &PseudoFs, tenant: &str) -> Vec<Bytes> {
+    let scope = tenant_scope(tenant);
+    let mut iter = fs
+        .inner
+        .storage
+        .scan_iter(BytesRange::unbounded())
+        .await
+        .unwrap();
+    let mut keys = Vec::new();
+    while let Some(record) = iter.next().await.unwrap() {
+        if tenant_scope_from_key(&record.key).is_ok_and(|found| found == scope) {
+            keys.push(record.key);
+        }
+    }
+    keys
+}
+
+async fn write(fs: &PseudoFs, tenant: &str, path: &str, content: &[u8]) {
+    fs.write_bytes(
+        tenant,
+        path,
+        Bytes::copy_from_slice(content),
+        Durability::Applied,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn delete_removes_whole_trees_at_once_and_refuses_the_root() {
+    let harness = harness().await;
+    let fs = &harness.fs;
+    for tenant in ["tenant-a", "tenant-b"] {
+        write(fs, tenant, "/a/b/c.txt", b"small").await;
+        write(fs, tenant, "/a/big.bin", &[1_u8; 64]).await;
+        write(fs, tenant, "/a/d/e/f.txt", b"nested").await;
+        fs.append_text(tenant, "/a/d/log.txt", "x".to_owned(), Durability::Applied)
+            .await
+            .unwrap();
+        fs.mkdir(tenant, "/a/empty", false, false).await.unwrap();
+        write(fs, tenant, "/keep.txt", b"kept").await;
+    }
+    fs.run_blob_maintenance().await.unwrap();
+    assert_eq!(remote_blobs(&harness), 2);
+
+    for root in ["/", "", ".", "//", "/a/..", "/a/b/../.."] {
+        assert!(
+            matches!(
+                fs.delete("tenant-a", root, Durability::Applied).await,
+                Err(Error::RootOperation)
+            ),
+            "{root:?}"
+        );
+    }
+    assert!(fs.exists("tenant-a", "/a/b/c.txt").await.unwrap());
+    assert!(matches!(
+        fs.delete("tenant-a", "/missing", Durability::Applied).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        fs.delete("tenant-a", "/../a", Durability::Applied).await,
+        Err(Error::InvalidPath(_))
+    ));
+
+    fs.delete("tenant-a", "/a", Durability::Written)
+        .await
+        .unwrap();
+    assert!(!fs.exists("tenant-a", "/a").await.unwrap());
+    assert!(!fs.exists("tenant-a", "/a/d/e/f.txt").await.unwrap());
+    let listed = fs.iterdir("tenant-a", "/").await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        ["/keep.txt"]
+    );
+    fs.delete("tenant-a", "/keep.txt", Durability::Applied)
+        .await
+        .unwrap();
+    assert!(fs.iterdir("tenant-a", "/").await.unwrap().is_empty());
+
+    fs.run_blob_maintenance().await.unwrap();
+    assert_eq!(
+        tenant_keys(fs, "tenant-a").await,
+        [inode_key(
+            tenant_scope("tenant-a"),
+            tenant_scope("tenant-a").root_id
+        )],
+        "only the root inode is left"
+    );
+    assert_eq!(remote_blobs(&harness), 1, "tenant-b's blob is kept");
+    assert_eq!(
+        fs.read_text("tenant-b", "/a/d/e/f.txt").await.unwrap(),
+        "nested"
+    );
+    assert_eq!(
+        fs.read_bytes("tenant-b", "/a/big.bin").await.unwrap(),
+        Bytes::from(vec![1_u8; 64])
+    );
+}
+
+#[tokio::test]
+async fn detached_trees_are_cleaned_up_after_a_restart_in_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = bucket_config(&dir, "pseudofs");
+    let fs = PseudoFs::open(config.clone()).await.unwrap();
+    // Stop the background worker, so cleanup only happens after the reopen.
+    fs.inner.closed.store(true, Ordering::Release);
+    fs.notify_garbage_worker();
+    // Enough entries in one directory to take several delete batches.
+    let entries = DELETE_BATCH_OPS;
+    for i in 0..entries {
+        write(&fs, TENANT, &format!("/t/wide/{i}.txt"), b"x").await;
+    }
+    write(&fs, TENANT, "/t/deep/a/b/c/d.bin", &[2_u8; 64]).await;
+    fs.delete(TENANT, "/t", Durability::Written).await.unwrap();
+    assert!(!fs.exists(TENANT, "/t").await.unwrap());
+    assert_eq!(
+        scan_keys(fs.inner.storage.as_ref(), detached_tree_prefix())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    fs.inner.storage.close().await.unwrap();
+    drop(fs);
+
+    let reopened = PseudoFs::open(config).await.unwrap();
+    reopened.run_blob_maintenance().await.unwrap();
+    let scope = tenant_scope(TENANT);
+    assert_eq!(
+        tenant_keys(&reopened, TENANT).await,
+        [inode_key(scope, scope.root_id)]
+    );
+    let blobs = dir.path().join("bucket/pseudofs/blobs");
+    assert_eq!(std::fs::read_dir(blobs).map_or(0, |dir| dir.count()), 0);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_directory_recreated_after_delete_survives_the_old_trees_cleanup() {
+    let Harness { fs, _dir, .. } = harness().await;
+    fs.inner.closed.store(true, Ordering::Release);
+    fs.notify_garbage_worker();
+    write(&fs, TENANT, "/a/old.txt", b"old").await;
+    fs.delete(TENANT, "/a", Durability::Applied).await.unwrap();
+    write(&fs, TENANT, "/a/new.txt", b"new").await;
+
+    fs.run_blob_maintenance().await.unwrap();
+    assert_eq!(fs.read_text(TENANT, "/a/new.txt").await.unwrap(), "new");
+    assert!(!fs.exists(TENANT, "/a/old.txt").await.unwrap());
+    assert_eq!(fs.iterdir(TENANT, "/a").await.unwrap().len(), 1);
+}

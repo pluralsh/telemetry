@@ -85,6 +85,15 @@ finish reading. Markers are durable and the worker's first pass starts with
 the server, so a crash never leaks or prematurely deletes a blob, and a
 backlog left by a crash does not delay serving.
 
+A recursive `Delete` of a directory unlinks it from its parent, deletes its
+inode, and writes a detached-tree marker in one batch. The worker runs these
+markers before garbage markers: it deletes the entries beneath the directory
+in batches, each together with the entry's inode and the marker that cleans up
+after it (a garbage marker for a file's chain, a detached-tree marker for a
+subdirectory), and then the directory's own marker. Nothing can reach a
+detached tree, so this needs no lock, and a crash resumes from the entries
+that are left.
+
 ## Keys
 
 Every key has the following outer layout:
@@ -95,8 +104,8 @@ Every key has the following outer layout:
 
 Record families are `i` (inode), `d` (directory entry), `g` (generation), `c`
 (inline content), `p` (blob pending upload), `r` (dead blob awaiting
-deletion), and `x` (garbage marker). The persisted `pseudofs/v3` SlateDB
-segment extractor returns the three-byte subsystem/version/family prefix, so
+deletion), `x` (garbage marker), and `t` (detached tree awaiting cleanup).
+The persisted `pseudofs/v3` SlateDB segment extractor returns the three-byte subsystem/version/family prefix, so
 each record family is its own segment and compacts independently: hot inode
 and directory records are not rewritten alongside inline content. Version 3
 is a hard format switch; earlier databases are not read.
