@@ -1291,6 +1291,21 @@ async fn tenant_keys(fs: &PseudoFs, tenant: &str) -> Vec<Bytes> {
     keys
 }
 
+/// Runs maintenance passes until no detached trees are left, as the worker
+/// does when a pass runs out of its tree cleanup budget.
+async fn drain_maintenance(fs: &PseudoFs) {
+    for _ in 0..100 {
+        fs.run_blob_maintenance().await.unwrap();
+        let left = scan_keys(fs.inner.storage.as_ref(), detached_tree_prefix())
+            .await
+            .unwrap();
+        if left.is_empty() {
+            return;
+        }
+    }
+    panic!("detached trees were never cleaned up");
+}
+
 async fn write(fs: &PseudoFs, tenant: &str, path: &str, content: &[u8]) {
     fs.write_bytes(
         tenant,
@@ -1356,7 +1371,7 @@ async fn delete_removes_whole_trees_at_once_and_refuses_the_root() {
         .unwrap();
     assert!(fs.iterdir("tenant-a", "/").await.unwrap().is_empty());
 
-    fs.run_blob_maintenance().await.unwrap();
+    drain_maintenance(fs).await;
     assert_eq!(
         tenant_keys(fs, "tenant-a").await,
         [inode_key(
@@ -1403,7 +1418,7 @@ async fn detached_trees_are_cleaned_up_after_a_restart_in_batches() {
     drop(fs);
 
     let reopened = PseudoFs::open(config).await.unwrap();
-    reopened.run_blob_maintenance().await.unwrap();
+    drain_maintenance(&reopened).await;
     let scope = tenant_scope(TENANT);
     assert_eq!(
         tenant_keys(&reopened, TENANT).await,
@@ -1427,4 +1442,52 @@ async fn a_directory_recreated_after_delete_survives_the_old_trees_cleanup() {
     assert_eq!(fs.read_text(TENANT, "/a/new.txt").await.unwrap(), "new");
     assert!(!fs.exists(TENANT, "/a/old.txt").await.unwrap());
     assert_eq!(fs.iterdir(TENANT, "/a").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn detached_tree_cleanup_yields_to_uploads_and_resumes() {
+    let harness = harness().await;
+    let fs = &harness.fs;
+    fs.inner.closed.store(true, Ordering::Release);
+    fs.notify_garbage_worker();
+    // More inline files than the per-pass budget of delete batches covers.
+    for i in 0..DELETE_BATCH_OPS {
+        write(fs, TENANT, &format!("/t/{i}.txt"), b"x").await;
+    }
+    write(fs, "tenant-b", "/image.bin", &[5_u8; 64]).await;
+    fs.delete(TENANT, "/t", Durability::Applied).await.unwrap();
+    let notify = Arc::clone(&fs.inner.blob_notify);
+    while tokio::time::timeout(Duration::from_millis(10), notify.notified())
+        .await
+        .is_ok()
+    {}
+
+    fs.run_blob_maintenance().await.unwrap();
+    assert_eq!(
+        scan_keys(fs.inner.storage.as_ref(), detached_tree_prefix())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the tree outlasts one pass"
+    );
+    assert_eq!(pending_blobs(fs).await, 0, "uploads still ran");
+    assert_eq!(remote_blobs(&harness), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), notify.notified())
+            .await
+            .is_ok(),
+        "the pass asks for another"
+    );
+
+    drain_maintenance(fs).await;
+    let scope = tenant_scope(TENANT);
+    assert_eq!(
+        tenant_keys(fs, TENANT).await,
+        [inode_key(scope, scope.root_id)]
+    );
+    assert_eq!(
+        fs.read_bytes("tenant-b", "/image.bin").await.unwrap(),
+        Bytes::from(vec![5_u8; 64])
+    );
 }

@@ -77,6 +77,9 @@ def test_model_deletes_trees_but_never_the_root() -> None:
     for root in ("/", "", "/a/.."):
         result = model.execute({"op": "delete", "tenant": "t", "path": root})
         assert result["error"]["kind"] == "root_operation"
+    # Like the server, the root is refused before the tenant is validated.
+    result = model.execute({"op": "delete", "tenant": "", "path": "/"})
+    assert result["error"]["kind"] == "root_operation"
     result = model.execute({"op": "delete", "tenant": "t", "path": "/missing"})
     assert result["error"]["kind"] == "not_found"
     assert model.execute({"op": "delete", "tenant": "t", "path": "/a"}) == {}

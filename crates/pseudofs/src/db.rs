@@ -41,6 +41,13 @@ pub use upload::FileUpload;
 use upload::TailCompaction;
 
 const DELETE_BATCH_OPS: usize = 512;
+/// Delete batches one maintenance pass spends on detached trees, so a large
+/// recursive delete can't hold off blob uploads and dead blob collection for
+/// every tenant. A pass that leaves trees behind wakes the worker for another.
+#[cfg(not(test))]
+const DETACHED_TREE_BATCHES_PER_PASS: usize = 32;
+#[cfg(test)]
+const DETACHED_TREE_BATCHES_PER_PASS: usize = 2;
 const MAX_GENERATION_CHAIN: u64 = 1_000_000;
 const BLOB_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 const BLOB_SCAN_BATCH: usize = 1024;
@@ -1026,15 +1033,19 @@ impl PseudoFs {
         });
     }
 
-    /// Deletes the entries beneath every directory a recursive delete has
+    /// Deletes the entries beneath directories a recursive delete has
     /// detached. Subdirectories get markers of their own as their entries are
-    /// deleted, so this repeats until none are left; files get garbage markers
-    /// for [`Self::cleanup_garbage`], which runs after it. A failing marker is
-    /// left for the next pass rather than blocking the others.
+    /// deleted, so this repeats until none are left or the pass has spent
+    /// [`DETACHED_TREE_BATCHES_PER_PASS`] batches, in which case it wakes the
+    /// worker for another pass once this one's uploads and blob collection
+    /// have run. Files get garbage markers for [`Self::cleanup_garbage`],
+    /// which runs after it. A failing marker is left for the next pass rather
+    /// than blocking the others.
     async fn cleanup_detached_trees(&self) -> Result<()> {
         let mut failed = HashSet::new();
         let mut first_error = None;
-        loop {
+        let mut budget = DETACHED_TREE_BATCHES_PER_PASS;
+        'pass: loop {
             let markers = scan_keys(self.inner.storage.as_ref(), detached_tree_prefix()).await?;
             let pending: Vec<Bytes> = markers
                 .into_iter()
@@ -1044,7 +1055,11 @@ impl PseudoFs {
                 break;
             }
             for key in pending {
-                if let Err(error) = self.cleanup_detached_tree(&key).await {
+                if budget == 0 {
+                    self.inner.blob_notify.notify_one();
+                    break 'pass;
+                }
+                if let Err(error) = self.cleanup_detached_tree(&key, &mut budget).await {
                     tracing::warn!("detached tree cleanup failed; will retry: {error}");
                     failed.insert(key);
                     first_error.get_or_insert(error);
@@ -1057,9 +1072,10 @@ impl PseudoFs {
     /// Deletes the entries directly beneath one detached directory, in
     /// batches that each delete entries and their inodes together with the
     /// markers that clean up after them, then the directory's own marker.
-    /// Nothing can reach the tree any more, so no lock is needed, and a crash
-    /// part way resumes from the entries that are left.
-    async fn cleanup_detached_tree(&self, key: &Bytes) -> Result<()> {
+    /// Each batch spends one of `budget`; when it runs out the marker stays
+    /// for the next pass. Nothing can reach the tree any more, so no lock is
+    /// needed, and a crash part way resumes from the entries that are left.
+    async fn cleanup_detached_tree(&self, key: &Bytes, budget: &mut usize) -> Result<()> {
         let storage = self.inner.storage.as_ref();
         let scope = tenant_scope_from_key(key)?;
         let Some(tree) = self.get_json::<DetachedTree>(key.clone()).await? else {
@@ -1089,6 +1105,10 @@ impl PseudoFs {
                 break;
             }
             storage.apply(ops).await?;
+            *budget = budget.saturating_sub(1);
+            if *budget == 0 {
+                return Ok(());
+            }
         }
         storage.apply(vec![RecordOp::Delete(key.clone())]).await?;
         Ok(())

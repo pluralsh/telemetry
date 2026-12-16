@@ -92,7 +92,9 @@ in batches, each together with the entry's inode and the marker that cleans up
 after it (a garbage marker for a file's chain, a detached-tree marker for a
 subdirectory), and then the directory's own marker. Nothing can reach a
 detached tree, so this needs no lock, and a crash resumes from the entries
-that are left.
+that are left. Each pass spends a bounded number of batches on detached trees
+and then wakes the worker for another, so a large delete can't hold off blob
+uploads and dead blob collection for other tenants.
 
 ## Keys
 
