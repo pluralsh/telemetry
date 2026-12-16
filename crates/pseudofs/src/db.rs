@@ -24,15 +24,15 @@ use uuid::Uuid;
 use crate::blob::{BlobDownload, BlobStore, Fetch, StagedBlob};
 use crate::codec::{
     PseudofsSegmentExtractor, TenantScope, blob_id_from_key, content_key, dead_blob_key,
-    dead_blob_prefix, decode, directory_entry_key, directory_entry_name, directory_prefix, encode,
-    garbage_key, garbage_prefix, generation_key, inode_key, pending_blob_key, pending_blob_prefix,
-    tenant_scope_from_key,
+    dead_blob_prefix, decode, detached_tree_key, detached_tree_prefix, directory_entry_key,
+    directory_entry_name, directory_prefix, encode, garbage_key, garbage_prefix, generation_key,
+    inode_key, pending_blob_key, pending_blob_prefix, tenant_scope_from_key,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::model::{
-    Content, DeadBlob, DirectoryEntry, Durability, FileHandle, FileKind, FileStat, GarbageMarker,
-    Generation, Inode, PendingBlob,
+    Content, DeadBlob, DetachedTree, DirectoryEntry, Durability, FileHandle, FileKind, FileStat,
+    GarbageMarker, Generation, Inode, PendingBlob,
 };
 
 mod upload;
@@ -41,6 +41,13 @@ pub use upload::FileUpload;
 use upload::TailCompaction;
 
 const DELETE_BATCH_OPS: usize = 512;
+/// Delete batches one maintenance pass spends on detached trees, so a large
+/// recursive delete can't hold off blob uploads and dead blob collection for
+/// every tenant. A pass that leaves trees behind wakes the worker for another.
+#[cfg(not(test))]
+const DETACHED_TREE_BATCHES_PER_PASS: usize = 32;
+#[cfg(test)]
+const DETACHED_TREE_BATCHES_PER_PASS: usize = 2;
 const MAX_GENERATION_CHAIN: u64 = 1_000_000;
 const BLOB_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 const BLOB_SCAN_BATCH: usize = 1024;
@@ -478,6 +485,37 @@ impl PseudoFs {
         self.finish_durability(durability).await
     }
 
+    /// Deletes a file, or a directory and everything beneath it. The root is
+    /// refused before anything is touched. A directory is unlinked from its
+    /// parent in one batch, so the whole tree disappears at once however large
+    /// it is; what was beneath it is deleted in the background (see
+    /// [`Self::cleanup_detached_trees`]).
+    pub async fn delete(&self, tenant: &str, path: &str, durability: Durability) -> Result<()> {
+        let path = normalize_path(path)?;
+        if path == "/" {
+            return Err(Error::RootOperation);
+        }
+        let scope = self.ensure_tenant(tenant).await?;
+        let _guard = self.mutation_guard(scope).await;
+        let inode = self.resolve_from_storage(tenant, scope, &path).await?;
+        let (parent_path, name) = parent_and_name(&path)?;
+        let parent = self
+            .resolve_from_storage(tenant, scope, &parent_path)
+            .await?;
+        let mut ops = vec![
+            RecordOp::Delete(directory_entry_key(scope, parent.id, &name)),
+            RecordOp::Delete(inode_key(scope, inode.id)),
+        ];
+        let cleanup = detach_ops(scope, &inode, &mut ops)?;
+        self.inner.storage.apply(ops).await?;
+        drop(_guard);
+        self.finish_durability(durability).await?;
+        if cleanup {
+            self.notify_garbage_worker();
+        }
+        Ok(())
+    }
+
     pub async fn iterdir(&self, tenant: &str, path: &str) -> Result<Vec<DirectoryEntry>> {
         let mut stream = self.stream_dir(tenant, path).await?;
         let mut entries = Vec::new();
@@ -668,15 +706,18 @@ impl PseudoFs {
         Ok(())
     }
 
-    /// Deletes unreferenced generations, uploads pending blobs, and deletes
-    /// expired dead blobs now, rather than waiting for the background worker.
+    /// Deletes detached trees and unreferenced generations, uploads pending
+    /// blobs, and deletes expired dead blobs now, rather than waiting for the
+    /// background worker.
     pub async fn run_blob_maintenance(&self) -> Result<()> {
         let _guard = self.inner.maintenance_lock.lock().await;
-        // One failing step must not stop the others.
+        // One failing step must not stop the others. Detached trees go first:
+        // they leave garbage markers for the files that were beneath them.
+        let detached = self.cleanup_detached_trees().await;
         let cleaned = self.cleanup_garbage().await;
         let uploaded = self.upload_pending_blobs().await;
         let collected = self.collect_dead_blobs().await;
-        cleaned.and(uploaded).and(collected)
+        detached.and(cleaned).and(uploaded).and(collected)
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -990,6 +1031,87 @@ impl PseudoFs {
                 tracing::debug!(blob = %id, "background cache fill failed: {error}");
             }
         });
+    }
+
+    /// Deletes the entries beneath directories a recursive delete has
+    /// detached. Subdirectories get markers of their own as their entries are
+    /// deleted, so this repeats until none are left or the pass has spent
+    /// [`DETACHED_TREE_BATCHES_PER_PASS`] batches, in which case it wakes the
+    /// worker for another pass once this one's uploads and blob collection
+    /// have run. Files get garbage markers for [`Self::cleanup_garbage`],
+    /// which runs after it. A failing marker is left for the next pass rather
+    /// than blocking the others.
+    async fn cleanup_detached_trees(&self) -> Result<()> {
+        let mut failed = HashSet::new();
+        let mut first_error = None;
+        let mut budget = DETACHED_TREE_BATCHES_PER_PASS;
+        'pass: loop {
+            let markers = scan_keys(self.inner.storage.as_ref(), detached_tree_prefix()).await?;
+            let pending: Vec<Bytes> = markers
+                .into_iter()
+                .filter(|key| !failed.contains(key))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for key in pending {
+                if budget == 0 {
+                    self.inner.blob_notify.notify_one();
+                    break 'pass;
+                }
+                if let Err(error) = self.cleanup_detached_tree(&key, &mut budget).await {
+                    tracing::warn!("detached tree cleanup failed; will retry: {error}");
+                    failed.insert(key);
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Deletes the entries directly beneath one detached directory, in
+    /// batches that each delete entries and their inodes together with the
+    /// markers that clean up after them, then the directory's own marker.
+    /// Each batch spends one of `budget`; when it runs out the marker stays
+    /// for the next pass. Nothing can reach the tree any more, so no lock is
+    /// needed, and a crash part way resumes from the entries that are left.
+    async fn cleanup_detached_tree(&self, key: &Bytes, budget: &mut usize) -> Result<()> {
+        let storage = self.inner.storage.as_ref();
+        let scope = tenant_scope_from_key(key)?;
+        let Some(tree) = self.get_json::<DetachedTree>(key.clone()).await? else {
+            return Ok(());
+        };
+        loop {
+            let mut iter = storage
+                .scan_prefix_iter(
+                    directory_prefix(scope, tree.inode_id),
+                    BytesRange::unbounded(),
+                    None,
+                )
+                .await?;
+            let mut ops = Vec::new();
+            while ops.len() < DELETE_BATCH_OPS {
+                let Some(record) = iter.next().await? else {
+                    break;
+                };
+                let child = decode_child(&record, scope)?;
+                ops.push(RecordOp::Delete(record.key));
+                if let Some(inode) = self.get_inode(scope, child.id).await? {
+                    ops.push(RecordOp::Delete(inode_key(scope, inode.id)));
+                    detach_ops(scope, &inode, &mut ops)?;
+                }
+            }
+            if ops.is_empty() {
+                break;
+            }
+            storage.apply(ops).await?;
+            *budget = budget.saturating_sub(1);
+            if *budget == 0 {
+                return Ok(());
+            }
+        }
+        storage.apply(vec![RecordOp::Delete(key.clone())]).await?;
+        Ok(())
     }
 
     /// Deletes every generation run behind a garbage marker. A failing marker
@@ -1389,6 +1511,21 @@ async fn scan_blob_keys(storage: &dyn StorageRead, prefix: Bytes) -> Result<Vec<
     Ok(keys)
 }
 
+/// Up to [`BLOB_SCAN_BATCH`] keys under `prefix`.
+async fn scan_keys(storage: &dyn StorageRead, prefix: Bytes) -> Result<Vec<Bytes>> {
+    let mut iter = storage
+        .scan_prefix_iter(prefix, BytesRange::unbounded(), None)
+        .await?;
+    let mut keys = Vec::new();
+    while let Some(record) = iter.next().await? {
+        keys.push(record.key);
+        if keys.len() >= BLOB_SCAN_BATCH {
+            break;
+        }
+    }
+    Ok(keys)
+}
+
 async fn pending_blob_ids(storage: &dyn StorageRead) -> Result<HashSet<Uuid>> {
     let mut iter = storage
         .scan_prefix_iter(pending_blob_prefix(), BytesRange::unbounded(), None)
@@ -1611,6 +1748,27 @@ pub(crate) fn parent_and_name(path: &str) -> Result<(String, String)> {
 
 fn put(key: Bytes, value: Bytes) -> PutRecordOp {
     PutRecordOp::new(Record::new(key, value))
+}
+
+/// Adds the marker that cleans up what a deleted inode leaves behind: its
+/// generation chain for a file, the entries beneath it for a directory.
+/// Returns whether it added one. The caller deletes the inode and the entry
+/// that pointed at it in the same batch.
+fn detach_ops(scope: TenantScope, inode: &Inode, ops: &mut Vec<RecordOp>) -> Result<bool> {
+    match inode.kind {
+        FileKind::File => match GarbageMarker::chain(inode) {
+            Some(marker) => {
+                ops.push(put_op(garbage_key(scope, marker.head), encode(&marker)?));
+                Ok(true)
+            }
+            None => Ok(false),
+        },
+        FileKind::Directory => {
+            let tree = DetachedTree { inode_id: inode.id };
+            ops.push(put_op(detached_tree_key(scope, inode.id), encode(&tree)?));
+            Ok(true)
+        }
+    }
 }
 
 pub(crate) fn put_op(key: Bytes, value: Bytes) -> RecordOp {

@@ -27,6 +27,7 @@ const CONTENT: u8 = b'c';
 const PENDING_BLOB: u8 = b'p';
 const DEAD_BLOB: u8 = b'r';
 const GARBAGE: u8 = b'x';
+const DETACHED_TREE: u8 = b't';
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TenantScope {
@@ -128,6 +129,14 @@ pub(crate) fn garbage_prefix() -> Bytes {
     family_prefix(GARBAGE)
 }
 
+pub(crate) fn detached_tree_key(scope: TenantScope, directory: Uuid) -> Bytes {
+    tagged_uuid(scope, DETACHED_TREE, directory)
+}
+
+pub(crate) fn detached_tree_prefix() -> Bytes {
+    family_prefix(DETACHED_TREE)
+}
+
 pub(crate) fn tenant_scope_from_key(key: &[u8]) -> Result<TenantScope> {
     if key.len() < TENANT_PREFIX_LEN || key[0] != SUBSYSTEM || key[1] != KEY_VERSION {
         return Err(Error::Corrupt("malformed PseudoFS record key".to_owned()));
@@ -224,6 +233,7 @@ mod tests {
             assert_eq!(blob_id_from_key(&pending).unwrap(), blob);
             assert_eq!(blob_id_from_key(&dead).unwrap(), blob);
             assert!(garbage_key(scope(root), blob).starts_with(&garbage_prefix()));
+            assert!(detached_tree_key(scope(root), blob).starts_with(&detached_tree_prefix()));
         }
     }
 

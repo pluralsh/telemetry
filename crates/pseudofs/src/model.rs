@@ -100,6 +100,13 @@ pub(crate) struct GarbageMarker {
     pub stop: Option<Uuid>,
 }
 
+/// A directory a recursive delete has unlinked from its parent. Its inode is
+/// already gone; the entries beneath it are deleted in the background.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct DetachedTree {
+    pub inode_id: Uuid,
+}
+
 impl GarbageMarker {
     pub(crate) fn chain(inode: &Inode) -> Option<Self> {
         inode.head.map(|head| Self {

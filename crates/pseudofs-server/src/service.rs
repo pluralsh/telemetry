@@ -298,6 +298,22 @@ impl PseudoFsApi for Service {
         Ok(Response::new(Empty {}))
     }
 
+    async fn delete(
+        &self,
+        request: Request<MutationPathRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let request = request.into_inner();
+        self.fs
+            .delete(
+                &request.tenant,
+                &request.path,
+                durability(request.durability),
+            )
+            .await
+            .map_err(status)?;
+        Ok(Response::new(Empty {}))
+    }
+
     #[allow(clippy::result_large_err)]
     async fn iterdir(
         &self,
@@ -628,8 +644,8 @@ mod tests {
     use futures::TryStreamExt;
     use proto::pseudofs::v1::pseudo_fs_client::PseudoFsClient;
     use proto::pseudofs::v1::{
-        GlobRequest, GrepRequest, PathRequest, StreamFileRequest, WriteBytesRequest,
-        WriteFileRequest, WriteFileStart, WriteTextRequest, write_file_request,
+        GlobRequest, GrepRequest, MutationPathRequest, PathRequest, StreamFileRequest,
+        WriteBytesRequest, WriteFileRequest, WriteFileStart, WriteTextRequest, write_file_request,
     };
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
@@ -1054,6 +1070,60 @@ mod tests {
             assert_eq!(detail.kind, kind);
             assert_eq!(detail.path, path);
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deletes_trees_but_not_the_root_over_grpc() {
+        const TENANT: &str = "tenant-a";
+        let TestServer {
+            endpoint,
+            handle: server,
+            _dir,
+        } = test_server(512).await;
+        let mut client = PseudoFsClient::connect(endpoint).await.unwrap();
+        for path in ["/dir/a/inner/deep", "/dir/b", "/keep"] {
+            client
+                .write_text(WriteTextRequest {
+                    path: path.to_owned(),
+                    value: "text".to_owned(),
+                    tenant: TENANT.to_owned(),
+                    ..WriteTextRequest::default()
+                })
+                .await
+                .unwrap();
+        }
+        let delete = |path: &str| MutationPathRequest {
+            path: path.to_owned(),
+            tenant: TENANT.to_owned(),
+            ..MutationPathRequest::default()
+        };
+
+        for (path, code, kind) in [
+            ("/", Code::PermissionDenied, "root_operation"),
+            ("", Code::PermissionDenied, "root_operation"),
+            ("/dir/..", Code::PermissionDenied, "root_operation"),
+            ("/missing", Code::NotFound, "not_found"),
+        ] {
+            let error = client.delete(delete(path)).await.unwrap_err();
+            assert_eq!(error.code(), code, "{path:?}");
+            assert_eq!(ErrorDetail::decode(error.details()).unwrap().kind, kind);
+        }
+        client.delete(delete("/dir")).await.unwrap();
+
+        let left: Vec<_> = client
+            .iterdir(PathRequest {
+                path: "/".to_owned(),
+                tenant: TENANT.to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .map_ok(|entry| entry.path)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(left, ["/keep"]);
         server.abort();
     }
 }

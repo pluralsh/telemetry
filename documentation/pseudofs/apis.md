@@ -12,8 +12,17 @@ transport policy.
 Unary methods mirror the operations expected by embedded runtimes:
 `Exists`, `IsFile`, `IsDir`, `IsSymlink`, `ReadText`, `ReadBytes`, `WriteText`,
 `WriteBytes`, `AppendText`, `AppendBytes`, `Open`, `Mkdir`, `Unlink`, `Rmdir`,
-`Stat`, `Rename`, `Resolve`, and `Absolute`. Unary file reads and writes are
-limited by `max_unary_file_size_bytes`.
+`Delete`, `Stat`, `Rename`, `Resolve`, and `Absolute`. Unary file reads and
+writes are limited by `max_unary_file_size_bytes`.
+
+`Delete` removes a file, or a directory and everything beneath it, so clients
+never walk a tree themselves. A path that resolves to the root, such as `/`,
+an empty path, or `/a/..`, is refused with `PERMISSION_DENIED` before anything
+is touched. A directory is unlinked from its parent in one atomic change: the
+whole tree disappears at once however large it is, and the request's
+durability covers that change. What was beneath it is deleted by the
+background worker, including after a restart. `Rmdir` still only removes an
+empty directory.
 
 `Iterdir` streams a snapshot-consistent directory listing without buffering the
 whole directory. `StreamFile` sends snapshot-consistent file chunks in order.
